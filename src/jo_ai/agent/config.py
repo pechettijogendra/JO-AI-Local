@@ -36,15 +36,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "top_k": 0,                        # 0 = server default (omitted)
     "max_tokens": 512,                 # 1 .. 4096
     # --- Voice ---
+    "stt_engine": "whisper",           # whisper (offline faster-whisper) | system (System.Speech)
     "whisper_model": "base.en",        # faster-whisper model name
     "tts_engine": "sapi",              # sapi | system_speech
     # --- Screen understanding ---
     "capture_interval": 4,             # seconds between sampled screenshots
     "capture_mode": "full_screen",     # full_screen | active_window
     "capture_monitor": 1,              # MSS monitor index (1 = primary)
+    "capture_max_width": 1280,         # screenshots are downscaled to this width cap
+    "capture_max_height": 960,         # ...and this height cap before sending to the VLM
     # --- Automation ---
     "automation_enabled": True,
     "allowed_folders": [],             # extra folders allowed for file tools
+    "emergency_stop_hotkey": "<ctrl>+<alt>+<esc>",  # global emergency STOP hotkey
     # --- UI ---
     "theme": "dark",                   # dark | light
 }
@@ -136,6 +140,14 @@ class Config:
         return _clamp_int(self.data.get("capture_monitor"), 1, 0, 16)
 
     @property
+    def capture_max_width(self) -> int:
+        return _clamp_int(self.data.get("capture_max_width"), 1280, 320, 3840)
+
+    @property
+    def capture_max_height(self) -> int:
+        return _clamp_int(self.data.get("capture_max_height"), 960, 240, 2160)
+
+    @property
     def capture_mode(self) -> str:
         mode = str(self.data.get("capture_mode", "full_screen")).lower()
         return mode if mode in _CAPTURE_MODES else "full_screen"
@@ -161,6 +173,15 @@ class Config:
         if not isinstance(raw, list):
             return []
         return [str(p) for p in raw if isinstance(p, str) and p.strip()]
+
+    @property
+    def automation_enabled(self) -> bool:
+        return bool(self.data.get("automation_enabled", True))
+
+    @property
+    def emergency_stop_hotkey(self) -> str:
+        combo = str(self.data.get("emergency_stop_hotkey", "") or "").strip()
+        return combo or str(DEFAULT_CONFIG["emergency_stop_hotkey"])
 
     @property
     def action_delay(self) -> float:

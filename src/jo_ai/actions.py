@@ -21,17 +21,70 @@ model's `requires_approval` field.
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
+import time
 from typing import Any, Callable
 
 from jo_ai.tools.write_tool import WriteTool, WriteToolError
 from jo_ai.tools.terminal import TerminalTool, TerminalError
 from jo_ai.tools.git_tools import GitTools
+from jo_ai.tools import file_ops
 from jo_ai.desktop_uia import DesktopUIA
+
+logger = logging.getLogger("jo_ai.actions")
 
 
 class ActionError(Exception):
     """Raised when an action cannot be parsed or executed."""
+
+
+# Tools that change the desktop, files or other state and therefore need
+# explicit approval before they run.
+_ALWAYS_APPROVE = {
+    "write_file", "apply_patch", "run_command", "git_commit", "git_push",
+    "click_element", "type_text", "scroll_element",
+    # Phase 6 — pointer/keyboard/window application control
+    "move_mouse", "click", "keyboard_type", "press_key", "hotkey", "scroll",
+    "open_app", "focus_window", "close_window",
+    # Phase 6 — file/folder operations
+    "make_folder", "copy_path", "move_path", "delete_path",
+}
+
+# Tools that require the global automation switch to be on.
+_AUTOMATION_TOOLS = {
+    "click_element", "type_text", "scroll_element", "highlight_element",
+    "highlight_elements", "capture_active_window", "get_active_window",
+    "list_ui_elements", "move_mouse", "click", "keyboard_type", "press_key",
+    "hotkey", "scroll", "open_app", "focus_window", "close_window",
+    "list_windows", "make_folder", "copy_path", "move_path", "delete_path",
+    "list_folder",
+}
+
+
+def _derive_status(result: str) -> str:
+    text = str(result or "")
+    if text.startswith("⏹"):
+        return "cancelled"
+    if text.startswith("⏱"):
+        return "timeout"
+    if "denied" in text.lower() and text.startswith("❌"):
+        return "denied"
+    if "Approval is required" in text:
+        return "denied"
+    if text.startswith("❌"):
+        return "error"
+    return "ok"
+
+
+def _derive_verified(result: str) -> bool | None:
+    lower = str(result or "").lower()
+    if "could not verify" in lower or "not verified" in lower or "unverified" in lower:
+        return False
+    if "verified" in lower:
+        return True
+    return None
 
 
 class ActionExecutor:
@@ -48,6 +101,11 @@ class ActionExecutor:
         step_callback=None,
         cursor_callback: Callable[[dict[str, int]], None] | None = None,
         action_delay: float = 0.0,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
+        desktop_input: Any = None,
+        allowed_folders_getter: Callable[[], list[str]] | None = None,
+        automation_enabled_getter: Callable[[], bool] | None = None,
+        allowed_folders: list[str] | None = None,
     ) -> None:
         self.write_tool = write_tool
         self.terminal = terminal
@@ -58,6 +116,49 @@ class ActionExecutor:
         self.step_callback = step_callback  # callable(str) -> None
         self.cursor_callback = cursor_callback
         self.action_delay = action_delay
+        self.audit_callback = audit_callback
+        self._desktop_input = desktop_input
+        self.allowed_folders_getter = allowed_folders_getter
+        self.automation_enabled_getter = automation_enabled_getter
+        self.allowed_folders = list(allowed_folders or [])
+
+    # ---------- Input / config helpers ----------
+
+    @property
+    def desktop_input(self):
+        """Lazily create a :class:`DesktopInput` (so imports stay cheap)."""
+        if self._desktop_input is None:
+            from jo_ai.desktop_input import DesktopInput
+
+            self._desktop_input = DesktopInput()
+        return self._desktop_input
+
+    def _wait_if_paused(self) -> None:
+        if self.task_controller is not None:
+            self.task_controller.wait_if_paused()
+
+    def _automation_enabled(self) -> bool:
+        if callable(self.automation_enabled_getter):
+            try:
+                return bool(self.automation_enabled_getter())
+            except Exception:  # noqa: BLE001
+                return True
+        return True
+
+    def _current_allowed_folders(self) -> list[str]:
+        if callable(self.allowed_folders_getter):
+            try:
+                value = self.allowed_folders_getter()
+                return [str(item) for item in (value or [])]
+            except Exception:  # noqa: BLE001
+                return list(self.allowed_folders)
+        return list(self.allowed_folders)
+
+    def _workspace_root(self) -> str:
+        root = getattr(self.write_tool, "workspace_root", None)
+        if root is None:
+            raise ActionError("No workspace is configured for file operations.")
+        return str(root)
 
     def parse_actions(self, text: str) -> list[dict[str, Any]]:
         """Extract action JSON blocks from model response text.
@@ -85,7 +186,7 @@ class ActionExecutor:
 
     def execute(self, action: dict[str, Any]) -> str:
         """Execute a single action dict. Returns a human-readable result."""
-        return self._execute_action(action)
+        return self._execute_logged(action)
 
     def execute_batch(self, actions: list[dict[str, Any]], limit: int = 5) -> list[str]:
         """Preview and approve one bounded plan, then execute its steps in order."""
@@ -95,29 +196,90 @@ class ActionExecutor:
 
         if any(self._requires_approval(action) for action in plan):
             if not self.approval_callback:
-                return ["❌ Approval is required, but no approval dialog is configured; nothing was executed."]
+                message = "❌ Approval is required, but no approval dialog is configured; nothing was executed."
+                for action in plan:
+                    self._audit(action, message, 0.0, approved=False, status="denied")
+                return [message]
             preview = "Approve this plan?\n\n" + "\n".join(
                 f"{index}. {self._preview(action)}"
                 for index, action in enumerate(plan, start=1)
             )
             if not self.approval_callback(preview):
-                return ["❌ User denied the action plan; nothing was executed."]
+                message = "❌ User denied the action plan; nothing was executed."
+                for action in plan:
+                    self._audit(action, message, 0.0, approved=False, status="denied")
+                return [message]
 
         results = []
         for action in plan:
-            result = self._execute_action(action, approval_granted=True)
+            result = self._execute_logged(action, approval_granted=True)
             results.append(result)
             if result.startswith(("❌", "⏹")):
                 break
         return results
 
+    # ---------- Audit logging ----------
+
     @staticmethod
-    def _requires_approval(action: dict[str, Any]) -> bool:
-        always_approve = {
-            "write_file", "apply_patch", "run_command", "git_commit",
-            "git_push", "click_element", "type_text", "scroll_element",
+    def _short_args(args: Any) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return {}
+        cleaned: dict[str, Any] = {}
+        for key, value in args.items():
+            if isinstance(value, str) and len(value) > 160:
+                cleaned[str(key)] = value[:157] + "..."
+            elif isinstance(value, (list, tuple)) and len(value) > 12:
+                cleaned[str(key)] = list(value[:12]) + ["..."]
+            else:
+                cleaned[str(key)] = value
+        return cleaned
+
+    def _audit(
+        self,
+        action: dict[str, Any],
+        result: str,
+        duration: float,
+        *,
+        approved: bool | None = None,
+        status: str | None = None,
+    ) -> None:
+        if self.audit_callback is None:
+            return
+        tool = str(action.get("tool", "")) if isinstance(action, dict) else ""
+        args = action.get("args", {}) if isinstance(action, dict) else {}
+        final_status = status or _derive_status(result)
+        if approved is None:
+            if self._requires_approval(action):
+                approved = final_status not in {"denied", "cancelled"}
+            else:
+                approved = None
+        entry = {
+            "tool": tool,
+            "status": final_status,
+            "approved": approved,
+            "verified": _derive_verified(result),
+            "summary": str(result or "")[:400],
+            "args": self._short_args(args),
+            "duration_ms": int(max(0.0, duration) * 1000),
+            "timestamp": time.time(),
         }
-        return bool(action.get("requires_approval", False)) or action.get("tool", "") in always_approve
+        try:
+            self.audit_callback(entry)
+        except Exception:  # noqa: BLE001
+            logger.debug("Audit callback failed for %s", tool, exc_info=True)
+
+    def _execute_logged(self, action: dict[str, Any], approval_granted: bool = False) -> str:
+        started = time.monotonic()
+        try:
+            result = self._execute_action(action, approval_granted=approval_granted)
+        except Exception as exc:  # noqa: BLE001
+            tool = action.get("tool", "action") if isinstance(action, dict) else "action"
+            result = f"❌ {tool} failed: {exc}"
+        self._audit(action, result, time.monotonic() - started)
+        return result
+
+    def _requires_approval(self, action: dict[str, Any]) -> bool:
+        return bool(action.get("requires_approval", False)) or action.get("tool", "") in _ALWAYS_APPROVE
 
     def _execute_action(
         self, action: dict[str, Any], approval_granted: bool = False
@@ -131,9 +293,14 @@ class ActionExecutor:
 
         tool = action.get("tool", "")
         args = action.get("args", {})
+        if not isinstance(args, dict):
+            args = {}
 
         if self.step_callback:
             self.step_callback(f"→ {tool}")
+
+        if tool in _AUTOMATION_TOOLS and not self._automation_enabled():
+            return "❌ Automation is disabled in Settings (automation_enabled = false)."
 
         if self._requires_approval(action) and not approval_granted:
             if not self.approval_callback:
@@ -174,6 +341,37 @@ class ActionExecutor:
                 return self._highlight_element(args)
             elif tool == "highlight_elements":
                 return self._highlight_elements(args)
+            # --- Phase 6: pointer / keyboard / window / file operations ---
+            elif tool == "list_windows":
+                return self._list_windows(args)
+            elif tool == "move_mouse":
+                return self._move_mouse(args)
+            elif tool == "click":
+                return self._click(args)
+            elif tool == "keyboard_type":
+                return self._keyboard_type(args)
+            elif tool == "press_key":
+                return self._press_key(args)
+            elif tool == "hotkey":
+                return self._hotkey(args)
+            elif tool == "scroll":
+                return self._scroll(args)
+            elif tool == "open_app":
+                return self._open_app(args)
+            elif tool == "focus_window":
+                return self._focus_window(args)
+            elif tool == "close_window":
+                return self._close_window(args)
+            elif tool == "make_folder":
+                return self._make_folder(args)
+            elif tool == "copy_path":
+                return self._copy_path(args)
+            elif tool == "move_path":
+                return self._move_path(args)
+            elif tool == "delete_path":
+                return self._delete_path(args)
+            elif tool == "list_folder":
+                return self._list_folder(args)
             else:
                 return f"❌ Unknown tool: {tool}"
         except InterruptedError as exc:
@@ -210,6 +408,46 @@ class ActionExecutor:
         if tool == "highlight_elements":
             names = args.get("names", [])
             return f"Highlight controls: {', '.join(map(str, names))}"
+        if tool == "move_mouse":
+            return f"Move mouse pointer to ({args.get('x')}, {args.get('y')})"
+        if tool == "click":
+            button = str(args.get("button", "left"))
+            clicks = args.get("clicks", 1)
+            prefix = "Double-" if str(clicks) == "2" else ""
+            where = (
+                f"({args.get('x')}, {args.get('y')})"
+                if args.get("x") is not None or args.get("y") is not None
+                else "the current pointer position"
+            )
+            return f"{prefix}{button} click at {where}"
+        if tool == "keyboard_type":
+            return f"Type {str(args.get('text', ''))[:200]!r} into the focused control"
+        if tool == "press_key":
+            return f"Press key: {args.get('key', '')}"
+        if tool == "hotkey":
+            return f"Press hotkey: {args.get('keys', args.get('combo', ''))}"
+        if tool == "scroll":
+            return f"Scroll {args.get('direction', 'down')} {args.get('amount', 3)} step(s)"
+        if tool == "open_app":
+            extra = args.get("args")
+            suffix = f" with arguments {extra!r}" if extra else ""
+            return f"Open application: {args.get('app', '')}{suffix}"
+        if tool == "focus_window":
+            return f"Switch to window matching '{args.get('title', args.get('query', ''))}'"
+        if tool == "close_window":
+            return f"Close window matching '{args.get('title', args.get('query', args.get('hwnd', '')))}'"
+        if tool == "make_folder":
+            return f"Create folder '{args.get('path', '')}'"
+        if tool == "copy_path":
+            return f"Copy '{args.get('source', '')}' to '{args.get('destination', args.get('to', ''))}'"
+        if tool == "move_path":
+            return f"Move '{args.get('source', '')}' to '{args.get('destination', args.get('to', ''))}'"
+        if tool == "delete_path":
+            return f"Delete '{args.get('path', '')}' (Recycle Bin when possible)"
+        if tool == "list_folder":
+            return f"List folder '{args.get('path', '')}'"
+        if tool == "list_windows":
+            return "List open windows"
         return f"Execute {tool}"
 
     def _move_cursor_to_element(self, runtime_id: list[int]) -> None:
@@ -468,3 +706,264 @@ class ActionExecutor:
         self._move_cursor_to_element(runtime_id)
         ok = self.desktop.scroll_element(runtime_id, direction, amount)
         return f"✅ Scrolled {direction}" if ok else "❌ Scroll failed"
+
+    # ---------- Phase 6: global pointer / keyboard tools ----------
+
+    def _focused_value(self) -> str | None:
+        if not self.desktop:
+            return None
+        reader = getattr(self.desktop, "focused_value", None)
+        if not callable(reader):
+            return None
+        try:
+            return reader()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _list_windows(self, args: dict[str, Any]) -> str:
+        from jo_ai import desktop_windows as dw
+
+        query = str(args.get("query", "") or "").strip().lower()
+        try:
+            windows = dw.list_windows(visible_only=True)
+        except Exception as exc:  # noqa: BLE001
+            return f"❌ Could not list windows: {exc}"
+        if query:
+            windows = [
+                window
+                for window in windows
+                if query in str(window.get("title", "")).lower()
+                or query in str(window.get("process", "")).lower()
+                or query in str(window.get("class_name", "")).lower()
+            ]
+        if not windows:
+            suffix = f" matching '{query}'" if query else ""
+            return f"🪟 No open windows found{suffix}."
+        lines = [f"🪟 Open windows ({len(windows)}):"]
+        for window in windows[:20]:
+            active = " ← active" if window.get("is_foreground") else ""
+            process = window.get("process") or "?"
+            lines.append(f"  • {str(window.get('title', ''))[:70]} [{process}]{active}")
+        return "\n".join(lines)
+
+    def _move_mouse(self, args: dict[str, Any]) -> str:
+        if args.get("x") is None or args.get("y") is None:
+            raise ActionError("move_mouse requires 'x' and 'y'")
+        target_x, target_y = int(args["x"]), int(args["y"])
+        duration = float(args.get("duration", 0.15) or 0.0)
+        actual_x, actual_y = self.desktop_input.move_to(
+            target_x, target_y, duration=duration, should_stop=self._wait_if_paused
+        )
+        self._pause_after_action()
+        if abs(actual_x - target_x) <= 3 and abs(actual_y - target_y) <= 3:
+            return f"✅ Moved mouse to ({actual_x}, {actual_y}) (verified)"
+        return (
+            f"⚠️ Mouse ended at ({actual_x}, {actual_y}) instead of "
+            f"({target_x}, {target_y}); could not verify exact position."
+        )
+
+    def _click(self, args: dict[str, Any]) -> str:
+        x = args.get("x")
+        y = args.get("y")
+        button = str(args.get("button", "left") or "left")
+        clicks = int(args.get("clicks", 1) or 1)
+        duration = float(args.get("duration", 0.05) or 0.0)
+        actual_x, actual_y = self.desktop_input.click(
+            None if x is None else int(x),
+            None if y is None else int(y),
+            button=button,
+            clicks=clicks,
+            duration=duration,
+            should_stop=self._wait_if_paused,
+        )
+        self._pause_after_action()
+        where = f"({actual_x}, {actual_y})" if (x is not None or y is not None) else "the pointer position"
+        return (
+            f"✅ Clicked {button} at {where} "
+            f"(pointer position confirmed; UI effect not verified)"
+        )
+
+    def _keyboard_type(self, args: dict[str, Any]) -> str:
+        text = args.get("text")
+        if text is None or str(text) == "":
+            raise ActionError("keyboard_type requires non-empty 'text'")
+        before = self._focused_value()
+        typed = self.desktop_input.type_text(
+            str(text), should_stop=self._wait_if_paused
+        )
+        after = self._focused_value()
+        self._pause_after_action()
+        if before is not None and after is not None and after != before:
+            return f"✅ Typed {typed} characters (verified: focused control value changed)"
+        return (
+            f"✅ Typed {typed} characters "
+            f"(could not verify text in the focused control)"
+        )
+
+    def _press_key(self, args: dict[str, Any]) -> str:
+        key = str(args.get("key", "") or "").strip()
+        if not key:
+            raise ActionError("press_key requires 'key'")
+        self.desktop_input.press_key(key, should_stop=self._wait_if_paused)
+        self._pause_after_action()
+        return f"✅ Pressed key '{key}' (key event sent; UI effect not verified)"
+
+    def _hotkey(self, args: dict[str, Any]) -> str:
+        keys = args.get("keys", args.get("combo", args.get("hotkey")))
+        if not keys:
+            raise ActionError("hotkey requires 'keys' (for example 'ctrl+s')")
+        combo = self.desktop_input.hotkey(keys, should_stop=self._wait_if_paused)
+        self._pause_after_action()
+        return f"✅ Sent hotkey {combo} (key events sent; UI effect not verified)"
+
+    def _scroll(self, args: dict[str, Any]) -> str:
+        direction = str(args.get("direction", "down") or "down").lower()
+        if direction not in {"up", "down"}:
+            raise ActionError("scroll direction must be 'up' or 'down'")
+        try:
+            steps = max(1, min(30, int(args.get("amount", 3) or 3)))
+        except (TypeError, ValueError) as exc:
+            raise ActionError("scroll amount must be an integer") from exc
+        wheel = steps * 120 if direction == "up" else -steps * 120
+        x = args.get("x")
+        y = args.get("y")
+        actual_x, actual_y = self.desktop_input.scroll(
+            wheel,
+            x=None if x is None else int(x),
+            y=None if y is None else int(y),
+            should_stop=self._wait_if_paused,
+        )
+        self._pause_after_action()
+        return (
+            f"✅ Scrolled {direction} {steps} step(s) at ({actual_x}, {actual_y}) "
+            f"(wheel event sent; scroll effect not verified)"
+        )
+
+    # ---------- Phase 6: windows & applications ----------
+
+    def _open_app(self, args: dict[str, Any]) -> str:
+        from jo_ai import desktop_windows as dw
+
+        app = str(args.get("app", "") or "").strip()
+        if not app:
+            raise ActionError("open_app requires 'app'")
+        try:
+            wait = max(0.0, min(30.0, float(args.get("wait", 8) or 0)))
+        except (TypeError, ValueError):
+            wait = 8.0
+        query = args.get("query")
+        result = dw.open_app(
+            app,
+            args.get("args"),
+            wait=wait,
+            should_stop=self._wait_if_paused,
+            query=str(query) if query else None,
+        )
+        pid = result.get("pid") or "?"
+        window = result.get("window")
+        if window:
+            return (
+                f"✅ Opened '{app}' (pid {pid}); window detected: "
+                f"'{str(window.get('title', ''))[:70]}' (verified)"
+            )
+        return (
+            f"✅ Launched '{app}' (pid {pid}); no matching window appeared within "
+            f"{wait:g}s (could not verify)"
+        )
+
+    def _focus_window(self, args: dict[str, Any]) -> str:
+        from jo_ai import desktop_windows as dw
+
+        title = str(args.get("title", args.get("query", args.get("name", ""))) or "").strip()
+        if not title:
+            raise ActionError("focus_window requires 'title'")
+        window = dw.find_window(title)
+        if not window:
+            return f"❌ No open window matches '{title}'"
+        if dw.activate_window(int(window["hwnd"])):
+            return f"✅ Focused window '{str(window.get('title', title))[:70]}' (verified)"
+        return f"❌ Could not bring window '{title}' to the foreground"
+
+    def _close_window(self, args: dict[str, Any]) -> str:
+        from jo_ai import desktop_windows as dw
+
+        hwnd = args.get("hwnd")
+        title = str(args.get("title", args.get("query", "")) or "").strip()
+        window = None
+        if hwnd is None:
+            if not title:
+                raise ActionError("close_window requires 'title' or 'hwnd'")
+            window = dw.find_window(title)
+            if not window:
+                return f"❌ No open window matches '{title}'"
+            hwnd = window["hwnd"]
+        try:
+            timeout = max(0.3, min(15.0, float(args.get("timeout", 3) or 3)))
+        except (TypeError, ValueError):
+            timeout = 3.0
+        label = str(window.get("title", title))[:70] if window else f"hwnd {hwnd}"
+        if dw.close_window(int(hwnd), timeout=timeout):
+            return f"✅ Closed window '{label}' (verified)"
+        return f"❌ Window '{label}' did not close within {timeout:g}s"
+
+    # ---------- Phase 6: file / folder operations ----------
+
+    def _path_arg(self, args: dict[str, Any], *names: str) -> str:
+        for name in names:
+            value = args.get(name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        raise ActionError(f"Missing required path argument ({names[0]})")
+
+    def _make_folder(self, args: dict[str, Any]) -> str:
+        result = file_ops.make_folder(
+            self._path_arg(args, "path"),
+            self._workspace_root(),
+            self._current_allowed_folders(),
+        )
+        return f"✅ Created folder {result['path']} (verified)"
+
+    def _copy_path(self, args: dict[str, Any]) -> str:
+        result = file_ops.copy_path(
+            self._path_arg(args, "source", "src", "from"),
+            self._path_arg(args, "destination", "dest", "to"),
+            self._workspace_root(),
+            self._current_allowed_folders(),
+        )
+        return f"✅ Copied {result['source']} → {result['destination']} (verified)"
+
+    def _move_path(self, args: dict[str, Any]) -> str:
+        result = file_ops.move_path(
+            self._path_arg(args, "source", "src", "from"),
+            self._path_arg(args, "destination", "dest", "to"),
+            self._workspace_root(),
+            self._current_allowed_folders(),
+        )
+        return f"✅ Moved {result['source']} → {result['destination']} (verified)"
+
+    def _delete_path(self, args: dict[str, Any]) -> str:
+        result = file_ops.delete_path(
+            self._path_arg(args, "path"),
+            self._workspace_root(),
+            self._current_allowed_folders(),
+        )
+        where = "Recycle Bin" if result.get("method") == "recycle_bin" else "permanently"
+        return f"✅ Deleted {result['path']} ({where}) (verified)"
+
+    def _list_folder(self, args: dict[str, Any]) -> str:
+        result = file_ops.list_folder(
+            self._path_arg(args, "path"),
+            self._workspace_root(),
+            self._current_allowed_folders(),
+            limit=int(args.get("limit", 40) or 40),
+        )
+        lines = [f"📁 {result['path']} ({result['count']}{'+' if result['truncated'] else ''} items):"]
+        for entry in result["entries"]:
+            if entry["type"] == "directory":
+                lines.append(f"  {entry['name']}/")
+            else:
+                size = entry.get("size")
+                lines.append(f"  {entry['name']} ({size} bytes)" if size is not None else f"  {entry['name']}")
+        if result["count"] == 0:
+            lines.append("  (empty)")
+        return "\n".join(lines)

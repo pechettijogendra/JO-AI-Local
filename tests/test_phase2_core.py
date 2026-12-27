@@ -330,24 +330,30 @@ class AppWiringTests(unittest.TestCase):
             model = FakeModel()
             app.model = model
 
-            with patch.object(
-                app, "capture_screen_png", return_value=screenshot
-            ) as capture:
+            from PIL import Image
+            from jo_ai.vision.capture import Frame
+
+            shot_path = Path(tmp) / "vision-shot.png"
+            Image.new("RGB", (64, 48), "blue").save(shot_path)
+            frame = Frame(
+                path=str(shot_path), sha256="x", width=64, height=48,
+                original_width=64, original_height=48, bytes=shot_path.stat().st_size,
+                captured_at=0.0, mode="active_window", monitor=1, label="window",
+            )
+            with patch.object(app, "capture_screen_frame", return_value=frame) as capture:
                 reply = app.handle_request("/vision What is visible?")
 
             self.assertEqual(reply, "A sample app window.")
-            capture.assert_called_once_with()
+            capture.assert_called_once_with(mode="active_window", monitor=None)
             self.assertEqual(
                 model.messages[-1]["content"][0],
                 {"type": "text", "text": "What is visible?"},
             )
+            # Images are passed to GenieX as a local absolute file path (no binary in memory/history).
             encoded = model.messages[-1]["content"][1]["image_url"]["url"]
-            self.assertTrue(encoded.startswith("data:image/png;base64,"))
-            self.assertEqual(
-                base64.b64decode(encoded.partition(",")[2]),
-                screenshot,
-            )
-            self.assertNotIn(encoded, str(app.memory.messages))
+            self.assertEqual(encoded, str(shot_path))
+            self.assertTrue(Path(encoded).is_absolute())
+            self.assertNotIn(str(shot_path), str(app.memory.messages))
             self.assertEqual(app.memory.messages[0]["content"], "What is visible?")
             app.history.close()
 
@@ -383,15 +389,16 @@ class AppWiringTests(unittest.TestCase):
                 "qualcomm/Qwen3-VL-4B-Instruct",
                 base_url="https://models.example.com",
             )
-            with patch.object(local_only, "capture_screen_png") as capture:
+            with patch.object(local_only, "capture_screen_frame") as capture:
                 self.assertIn(
-                    "only to a local GenieX endpoint",
+                    "local GenieX endpoint",
                     local_only.handle_request("/vision"),
                 )
                 capture.assert_not_called()
             local_only.history.close()
 
-    def test_screen_capture_is_in_memory_and_bounded(self) -> None:
+    def test_screen_capture_uses_mss_and_is_bounded(self) -> None:
+        import types
         from PIL import Image
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -402,14 +409,40 @@ class AppWiringTests(unittest.TestCase):
                 enable_desktop=True,
                 history_db_path=str(Path(tmp) / "h.db"),
             )
+            app.screen_dir = str(Path(tmp) / "shots")
             sample = Image.new("RGB", (2560, 1440), "blue")
-            with patch("PIL.ImageGrab.grab", return_value=sample) as grab:
+            grabbed = []
+
+            class FakeShot:
+                size = sample.size
+                rgb = sample.tobytes()
+
+            class FakeSct:
+                monitors = [{"left": 0, "top": 0, "width": 3840, "height": 1440},
+                            {"left": 0, "top": 0, "width": 2560, "height": 1440}]
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def grab(self, region):
+                    grabbed.append(dict(region))
+                    return FakeShot()
+
+            fake_mss = types.SimpleNamespace(MSS=lambda: FakeSct())
+            with patch.dict(sys.modules, {"mss": fake_mss}):
                 png = app.capture_screen_png()
 
-            grab.assert_called_once_with(all_screens=True)
+            self.assertEqual(grabbed, [{"left": 0, "top": 0, "width": 2560, "height": 1440}])
+            self.assertTrue(png.startswith(b"\x89PNG"))
             with Image.open(io.BytesIO(png)) as captured:
-                self.assertLessEqual(captured.width, 1920)
-                self.assertLessEqual(captured.height, 1080)
+                self.assertLessEqual(captured.width, 1280)
+                self.assertLessEqual(captured.height, 960)
+                self.assertEqual(captured.size, (1280, 720))
+            # Only the latest frame metadata lives in memory; old screenshots are pruned.
+            self.assertEqual(len(list((Path(tmp) / "shots").glob("jo-screen-*.png"))), 1)
             app.history.close()
 
     def test_handle_request_records_history_and_clears_into_new_session(self) -> None:

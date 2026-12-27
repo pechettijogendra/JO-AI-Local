@@ -9,8 +9,11 @@ Requires: pywin32 (pip install pywin32)
 from __future__ import annotations
 
 import ctypes
+import logging
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger("jo_ai.desktop_uia")
 
 
 def _check_pywin32() -> bool:
@@ -134,31 +137,96 @@ class DesktopUIA:
         return False
 
     def type_text(self, runtime_id: list[int], text: str) -> bool:
-        """Type text into the element identified by runtime_id."""
+        """Type text into the element identified by runtime_id.
+
+        Uses pynput character injection (via :class:`DesktopInput`) instead of
+        UIA SendKeys, because SendKeys treats characters like ``{``, ``+`` and
+        ``^`` as control syntax.  Falls back to SendKeys only if pynput fails.
+        """
         try:
             element = self._element_by_runtime_id(runtime_id)
-            if element:
-                element.SetFocus()
-                self.auto.SendKeys(text)
+            if not element:
+                return False
+            element.SetFocus()
+            try:
+                from jo_ai.desktop_input import DesktopInput
+
+                DesktopInput().type_text(str(text))
                 return True
+            except Exception:  # noqa: BLE001
+                logger.debug("pynput typing failed; falling back to SendKeys.", exc_info=True)
+            self.auto.SendKeys(str(text).replace("{", "{{").replace("}", "}}"))
+            return True
         except Exception:  # noqa: BLE001
-            pass
-        return False
+            return False
 
     def scroll_element(self, runtime_id: list[int], direction: str, amount: int = 3) -> bool:
-        """Scroll the element. direction: 'up' or 'down'."""
+        """Scroll the element's region with the mouse wheel at its center.
+
+        Direction: 'up' or 'down'.  Uses real wheel events instead of arrow-key
+        SendKeys, which often did nothing in scrollable panes.
+        """
         try:
             element = self._element_by_runtime_id(runtime_id)
-            if element:
-                element.SetFocus()
-                if direction == "up":
-                    self.auto.SendKeys("{VK_UP " + str(amount) + "}")
-                else:
-                    self.auto.SendKeys("{VK_DOWN " + str(amount) + "}")
-                return True
+            if not element:
+                return False
+            element.SetFocus()
+            bounds = self.get_element_bounds(runtime_id)
+            try:
+                steps = max(1, min(30, int(amount)))
+            except (TypeError, ValueError):
+                steps = 3
+            wheel = steps * 120 if str(direction).lower() == "up" else -steps * 120
+            from jo_ai.desktop_input import DesktopInput
+
+            controller = DesktopInput()
+            if bounds:
+                cx = (bounds["left"] + bounds["right"]) // 2
+                cy = (bounds["top"] + bounds["bottom"]) // 2
+                controller.scroll(wheel, x=cx, y=cy)
+            else:
+                controller.scroll(wheel)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    # ---------- Verification helpers ----------
+
+    def _element_value(self, element: Any) -> str | None:
+        """Best-effort read of an element's text value (None if unsupported)."""
+        if element is None:
+            return None
+        try:
+            pattern = element.GetValuePattern()
+            value = pattern.Value
+            if value is not None:
+                return str(value)
         except Exception:  # noqa: BLE001
             pass
-        return False
+        try:
+            pattern = element.GetTextPattern()
+            value = pattern.DocumentRange.GetText(2048)
+            if value is not None:
+                return str(value)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def read_element_value(self, runtime_id: list[int]) -> str | None:
+        """Return the text/value of an element, or None when unavailable."""
+        try:
+            element = self._element_by_runtime_id(runtime_id)
+            return self._element_value(element)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def focused_value(self) -> str | None:
+        """Return the value of the focused control if it exposes text."""
+        try:
+            element = self.auto.GetFocusedControl()
+            return self._element_value(element)
+        except Exception:  # noqa: BLE001
+            return None
 
     # ---------- Internals ----------
 

@@ -101,15 +101,21 @@ def main() -> None:
     try:
         hotkey.start()
         activity_monitor.start()
+        emergency = core.start_emergency_stop_listener()
 
         print("JO AI notch is running.")
         print("Press Ctrl+J to show/hide the notch.")
+        if emergency.get("running"):
+            print(f"Emergency STOP hotkey: {emergency.get('combo')} (cancels the active task instantly).")
+        else:
+            print("Emergency STOP hotkey could not be registered:", emergency.get("last_error"))
         print("Close this terminal to exit JO AI.")
 
         sys.exit(app.exec())
     finally:
         hotkey.stop()
         activity_monitor.stop()
+        core.stop_emergency_stop_listener()
         capsule.shutdown()
 
 

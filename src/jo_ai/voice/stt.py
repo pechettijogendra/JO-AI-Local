@@ -13,6 +13,31 @@ import time
 from threading import Event
 
 
+def listen_whisper(
+    timeout: int = 10,
+    cancel_event: Event | None = None,
+    *,
+    model_name: str = "base.en",
+) -> str | None:
+    """Record one utterance from the microphone and transcribe with Whisper.
+
+    Returns the recognized text, or None when cancelled / no speech heard.
+    Raises RecorderError or WhisperError with actionable messages on failure.
+    """
+    if cancel_event and cancel_event.is_set():
+        return None
+    from jo_ai.voice import whisper_stt
+    from jo_ai.voice.recorder import MicRecorder
+
+    recorder = MicRecorder()
+    samples = recorder.record(max_seconds=float(timeout), cancel_event=cancel_event)
+    if samples.size == 0 or (cancel_event and cancel_event.is_set()):
+        return None
+    result = whisper_stt.transcribe(samples, model_name=model_name)
+    text = (result.get("text") or "").strip()
+    return text or None
+
+
 def listen_once(timeout: int = 10, cancel_event: Event | None = None) -> str | None:
     """Recognize one spoken utterance using Windows Speech Recognition.
 
