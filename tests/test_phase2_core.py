@@ -93,6 +93,19 @@ class ConfigTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_vlm_capability_and_local_endpoint_detection(self) -> None:
+        vision = GenieXAdapter("qualcomm/Qwen3-VL-4B-Instruct:W4A16")
+        text = GenieXAdapter("qualcomm/Qwen3-4B-Instruct-2507")
+        remote = GenieXAdapter(
+            "qualcomm/Qwen3-VL-4B-Instruct",
+            base_url="https://models.example.com",
+        )
+
+        self.assertTrue(vision.supports_images())
+        self.assertTrue(vision.is_local_endpoint)
+        self.assertFalse(text.supports_images())
+        self.assertFalse(remote.is_local_endpoint)
+
     def test_payload_uses_configured_url_params_and_reasoning_fallback(self) -> None:
         adapter = GenieXAdapter(
             "qualcomm/Qwen3-VL-4B-Instruct",
@@ -142,7 +155,7 @@ class AdapterTests(unittest.TestCase):
         with patch(
             "jo_ai.models.geniex_adapter.urlopen",
             return_value=_FakeResponse(
-                '{"data":[{"id":"qualcomm/Qwen3-VL-4B-Instruct"},{"id":"qualcomm/Qwen3-0.6B"}]}'
+                '{"data":[{"id":"qualcomm/Qwen3-VL-4B-Instruct:W4A16"},{"id":"qualcomm/Qwen3-0.6B:W4A16"}]}'
             ),
         ):
             health = adapter.health()
@@ -246,6 +259,77 @@ class HistoryTests(unittest.TestCase):
 
 
 class AppWiringTests(unittest.TestCase):
+    def test_vision_command_sends_ephemeral_image_only_to_local_vlm(self) -> None:
+        screenshot = b"\x89PNG\r\n\x1a\nsynthetic"
+
+        class FakeModel:
+            is_local_endpoint = True
+
+            def __init__(self) -> None:
+                self.messages = None
+
+            def supports_images(self) -> bool:
+                return True
+
+            def chat(self, messages, max_tokens=None, temperature=None):
+                self.messages = messages
+                return "A sample app window."
+
+        class FakeDesktop:
+            def capture_active_window_png(self) -> bytes:
+                return screenshot
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cfg = Config(Path(tmp) / "config.json")
+            app = JOApp(
+                tmp,
+                config=cfg,
+                enable_desktop=True,
+                history_db_path=str(Path(tmp) / "h.db"),
+            )
+            model = FakeModel()
+            app.model = model
+            app.desktop = FakeDesktop()
+
+            reply = app.handle_request("/vision What is visible?")
+
+            self.assertEqual(reply, "A sample app window.")
+            self.assertEqual(
+                model.messages[-1]["content"][0],
+                {"type": "text", "text": "What is visible?"},
+            )
+            encoded = model.messages[-1]["content"][1]["image_url"]["url"]
+            self.assertTrue(encoded.startswith("data:image/png;base64,"))
+            self.assertEqual(
+                base64.b64decode(encoded.partition(",")[2]),
+                screenshot,
+            )
+            self.assertNotIn(encoded, str(app.memory.messages))
+            self.assertEqual(app.memory.messages[0]["content"], "What is visible?")
+            app.history.close()
+
+    def test_vision_command_requires_screen_permission_and_vlm(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cfg = Config(Path(tmp) / "config.json")
+            app = JOApp(
+                tmp,
+                config=cfg,
+                enable_desktop=False,
+                history_db_path=str(Path(tmp) / "h.db"),
+            )
+            self.assertIn("Screen access is disabled", app.handle_request("/vision"))
+            app.history.close()
+
+            cfg.set("model_id", "qualcomm/Qwen3-4B-Instruct-2507")
+            denied = JOApp(
+                tmp,
+                config=cfg,
+                enable_desktop=True,
+                history_db_path=str(Path(tmp) / "h2.db"),
+            )
+            self.assertIn("does not support images", denied.handle_request("/vision"))
+            denied.history.close()
+
     def test_handle_request_records_history_and_clears_into_new_session(self) -> None:
         class FakeModel:
             def chat(self, messages, max_tokens=None, temperature=None):

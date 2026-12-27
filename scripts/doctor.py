@@ -127,27 +127,21 @@ def check_server() -> list[str]:
     issues: list[str] = []
     print("\nLocal server check:")
     try:
-        payload = {
-            "model": "local-check",
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 5,
-            "stream": False,
-        }
-        request = Request(
-            GENIEX_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(request, timeout=10) as response:
+        # GET /v1/models is fast and does not trigger model loading (a chat
+        # request can block for a long time while the NPU loads weights).
+        models_url = GENIEX_URL.rsplit("/v1/", 1)[0] + "/v1/models"
+        with urlopen(models_url, timeout=8) as response:
             body = response.read().decode("utf-8", errors="replace")
-        print(f"  OK: GenieX server is responding at {GENIEX_URL} (HTTP {response.status})")
-        print(f"  Response: {body[:200]}")
+        names: list[str] = []
+        try:
+            parsed = json.loads(body)
+            names = [str(item.get("id")) for item in parsed.get("data", []) if isinstance(item, dict) and item.get("id")]
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"  OK: GenieX server is running at {models_url} (HTTP {response.status})")
+        print(f"  Models: {', '.join(names) if names else '(none listed)'}")
     except HTTPError as exc:
-        # HTTP 4xx/5xx means the server IS running — it just rejected our
-        # test payload (e.g. unknown model). That's fine for connectivity.
-        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-        print(f"  Server reachable (HTTP {exc.code}): {body[:200]}")
+        print(f"  Server reachable but /v1/models returned HTTP {exc.code}")
         if exc.code >= 500:
             issues.append(f"GenieX server error: HTTP {exc.code}")
     except URLError as exc:

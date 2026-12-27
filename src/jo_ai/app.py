@@ -11,6 +11,7 @@ Design:
 
 from __future__ import annotations
 
+import base64
 import logging
 import re
 import sys
@@ -231,6 +232,8 @@ class JOApp:
             return self._describe_ui_elements()
         if low == "/screen":
             return self._capture_screen()
+        if low == "/vision" or low.startswith("/vision "):
+            return self._describe_screen_visually(user_input[len("/vision"):].strip())
         if low in {"/clear", "/new"}:
             self.memory.clear()
             if getattr(self, "history", None) is not None:
@@ -649,6 +652,48 @@ shows one approval preview before it runs; use Stop to cancel the remaining step
         if not path:
             return "❌ Could not capture screen."
         return f"📸 Screenshot saved: {path}"
+
+    def _describe_screen_visually(self, prompt: str) -> str:
+        if not self.enable_desktop:
+            return "❌ Screen access is disabled. Enable screen permission to use /vision."
+        if not self.model.supports_images():
+            return (
+                "❌ The selected model does not support images. Select a GenieX VLM, "
+                "such as qualcomm/Qwen3-VL-4B-Instruct."
+            )
+        if not self.model.is_local_endpoint:
+            return "❌ Screen images are sent only to a local GenieX endpoint."
+
+        try:
+            image = self.capture_active_window_png()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Could not capture active window for visual analysis: %s", exc)
+            return f"❌ Could not capture the active window: {exc}"
+
+        question = prompt or "Describe the visible app window and its important controls."
+        image_url = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+        messages = self.memory.as_messages(self._build_chat_prompt(question))
+        messages.append({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": question},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ],
+        })
+
+        try:
+            reply = self.model.chat(messages, max_tokens=512).strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Visual model request failed: %s", exc)
+            return f"❌ Model error: {exc}"
+        if not reply:
+            return "❌ The vision model returned an empty response."
+
+        self._remember("user", question)
+        self._remember("assistant", reply)
+        if self.enable_voice:
+            self.speak(reply)
+        return reply
 
 
 def run_console(workspace_root: str, model_id: str = "ai-hub-models/Qwen3-0.6B") -> None:

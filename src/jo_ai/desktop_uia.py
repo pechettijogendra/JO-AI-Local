@@ -89,6 +89,28 @@ class DesktopUIA:
         except Exception as exc:  # noqa: BLE001
             return None
 
+    def capture_active_window_png(self) -> bytes:
+        """Capture the active window in memory without writing a screenshot file."""
+        from io import BytesIO
+
+        from PIL import ImageGrab
+
+        window = self.auto.GetForegroundControl()
+        if not window:
+            raise RuntimeError("No active window is available to capture.")
+        try:
+            rect = window.BoundingRectangle
+            if rect.right <= rect.left or rect.bottom <= rect.top:
+                raise RuntimeError("The active window has invalid screen bounds.")
+            image = ImageGrab.grab(
+                bbox=(rect.left, rect.top, rect.right, rect.bottom)
+            )
+            buffer = BytesIO()
+            image.save(buffer, format="PNG")
+            return buffer.getvalue()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Could not capture the active window: {exc}") from exc
+
     # ---------- Action ----------
 
     def focus_element(self, runtime_id: list[int]) -> bool:

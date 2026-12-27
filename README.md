@@ -98,7 +98,7 @@ settings are saved in the local JO AI configuration.
 | Text chat | Sends completed text requests to the local GenieX chat endpoint. |
 | Voice input | Captures one utterance through Windows `System.Speech`; sends the recognized text after capture finishes. It is not a continuous audio stream. |
 | Spoken responses | Optional Windows SAPI text-to-speech. This is separate from model-generated streaming speech. |
-| Screen awareness | Enumerates accessible UIA elements in the active window. A screenshot can be captured on request, but screenshots are not currently streamed to the model. |
+| Screen awareness | `/vision [question]` captures the active window in memory and sends one image to a selected GenieX VLM over a loopback-only endpoint. The image is not saved by this feature. This is on-demand analysis, not a live video stream. `/screen` remains a screenshot-to-file command. |
 | Desktop actions | Click, type, and scroll supported UIA controls. Targets must be visible, enabled, and resolvable by name/runtime ID. |
 | Plans and approval | Multi-step plans are limited to five actions. UI-changing actions require one approval for the plan; execution stops after a failed step. |
 | Stop/cancel | The Stop control can cancel listening or prevent later plan steps from running. A synchronous UIA call already in progress is not preempted. |
@@ -107,9 +107,12 @@ settings are saved in the local JO AI configuration.
 | User takeover | While a task is active, system-wide physical keyboard and mouse input pauses/yields the task; injected agent input is ignored. User input during cursor travel interrupts that movement before the UIA action. A synchronous UIA call already in progress cannot be preempted. |
 | Action speed | Deliberate, balanced, and fast settings change inter-action delay. Cursor speed is a separate setting that changes physical pointer travel duration. Neither setting changes model inference speed. |
 
-The current model adapter explicitly sends `stream: false` and reports that it
-does not support images. The current speech flow waits for one recognition
-result before calling the normal text request handler.
+The current chat adapter sends `stream: false`. Image input is supported only
+when the selected GenieX model ID is a VLM. Use `/vision [question]` for
+explicit, one-shot active-window analysis; screenshots are sent only to a
+loopback GenieX endpoint and are not added to chat history or written to disk.
+The current speech flow waits for one recognition result before calling the
+normal text request handler.
 
 ## Model recommendation
 
@@ -155,14 +158,15 @@ pass images; it does not, by itself, provide continuous audio/video streaming.
 ### Current model status
 
 The local GenieX cache includes `qualcomm/Qwen3-4B-Instruct-2507` (3.0 GiB,
-W4A16), and the saved JO AI configuration now selects that model. A local
-chat smoke test using the configured model ID returned `OK`. A fresh
+W4A16) and `qualcomm/Qwen3-VL-4B-Instruct` (4.1 GiB, W4A16). A local
+synthetic-image smoke test using the VLM returned the expected image text. The
+saved JO AI configuration selects the VLM by default, though a previous saved
+model choice can override it. A fresh
 configuration without a saved `model_id` still falls back to
 `ai-hub-models/Qwen3-0.6B` from `Config.DEFAULT_CONFIG`.
 
-The existing adapter in `src/jo_ai/models/geniex_adapter.py` is a local,
-text-only, non-streaming adapter. Changing `model_id` in settings will not
-turn it into a real-time multimodal adapter.
+The GenieX adapter supports one-shot image content for VLM model IDs. It
+remains non-streaming and cannot consume continuous audio/video.
 
 ## Qwen3-Omni migration
 
