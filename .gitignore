@@ -1,5 +1,5 @@
 
-# Python cache
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -10,17 +10,18 @@ __pycache__/
 venv/
 env/
 
-# Environment variables and secrets
+# Secrets
 .env
 .env.*
 
-# AI model files
+# AI models
 models/
 *.gguf
 *.onnx
 *.safetensors
+*.bin
 
-# Frontend dependencies (if added later)
+# Frontend
 node_modules/
 dist/
 
@@ -32,5 +33,5 @@ dist/
 Thumbs.db
 Desktop.ini
 
-# Logs and databases
+# Logs
 *.log
