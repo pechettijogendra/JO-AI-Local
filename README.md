@@ -98,7 +98,7 @@ settings are saved in the local JO AI configuration.
 | Text chat | Sends completed text requests to the local GenieX chat endpoint. |
 | Voice input | Captures one utterance through Windows `System.Speech`; sends the recognized text after capture finishes. It is not a continuous audio stream. |
 | Spoken responses | Optional Windows SAPI text-to-speech. This is separate from model-generated streaming speech. |
-| Screen awareness | `/vision [question]` captures the active window in memory and sends one image to a selected GenieX VLM over a loopback-only endpoint. The image is not saved by this feature. This is on-demand analysis, not a live video stream. `/screen` remains a screenshot-to-file command. |
+| Screen awareness | `/vision [question]` captures the desktop in memory, scales it to at most 1920×1080, and sends one image to a selected GenieX VLM over a loopback-only endpoint. The image is not saved by this feature. This is on-demand analysis, not a live video stream. `/screen` remains an active-window screenshot-to-file command. |
 | Desktop actions | Click, type, and scroll supported UIA controls. Targets must be visible, enabled, and resolvable by name/runtime ID. |
 | Plans and approval | Multi-step plans are limited to five actions. UI-changing actions require one approval for the plan; execution stops after a failed step. |
 | Stop/cancel | The Stop control can cancel listening or prevent later plan steps from running. A synchronous UIA call already in progress is not preempted. |
@@ -109,7 +109,7 @@ settings are saved in the local JO AI configuration.
 
 The current chat adapter sends `stream: false`. Image input is supported only
 when the selected GenieX model ID is a VLM. Use `/vision [question]` for
-explicit, one-shot active-window analysis; screenshots are sent only to a
+explicit, one-shot desktop analysis; screenshots are sent only to a
 loopback GenieX endpoint and are not added to chat history or written to disk.
 The current speech flow waits for one recognition result before calling the
 normal text request handler.
@@ -314,7 +314,8 @@ device; the current `fast` action delay is not a model-speed benchmark.
 - `scripts/run_capsule.py` - Qt capsule startup, GenieX setup, and approval UI.
 - `src/jo_ai/app.py` - request routing, voice entry point, UIA context, and
   action planning.
-- `src/jo_ai/models/geniex_adapter.py` - current text-only GenieX adapter.
+- `src/jo_ai/models/geniex_adapter.py` - local GenieX text and one-shot VLM
+  adapter.
 - `src/jo_ai/voice/stt.py` - current one-shot Windows speech recognition.
 - `src/jo_ai/voice/tts.py` - Windows SAPI speech output.
 - `src/jo_ai/desktop_uia.py` - Windows UI Automation inspection and actions.

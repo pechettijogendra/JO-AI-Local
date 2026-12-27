@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -140,6 +141,29 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(payload["max_tokens"], 256)
         self.assertFalse(payload["stream"])
 
+    def test_chat_preserves_openai_image_content_parts(self) -> None:
+        adapter = GenieXAdapter("qualcomm/Qwen3-VL-4B-Instruct")
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,c2FtcGxl"},
+                },
+            ],
+        }]
+        captured = {}
+
+        def fake_urlopen(request, timeout=None):
+            captured["payload"] = json.loads(request.data.decode("utf-8"))
+            return _FakeResponse('{"choices":[{"message":{"content":"A window."}}]}')
+
+        with patch("jo_ai.models.geniex_adapter.urlopen", side_effect=fake_urlopen):
+            self.assertEqual(adapter.chat(messages), "A window.")
+
+        self.assertEqual(captured["payload"]["messages"], messages)
+
     def test_omits_top_k_when_zero_and_uses_overrides(self) -> None:
         adapter = GenieXAdapter("m", temperature=0.5, top_p=None, top_k=0, max_tokens=100)
         payload = adapter._build_payload([], max_tokens=None, temperature=None, stream=False)
@@ -275,10 +299,6 @@ class AppWiringTests(unittest.TestCase):
                 self.messages = messages
                 return "A sample app window."
 
-        class FakeDesktop:
-            def capture_active_window_png(self) -> bytes:
-                return screenshot
-
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             cfg = Config(Path(tmp) / "config.json")
             app = JOApp(
@@ -289,11 +309,14 @@ class AppWiringTests(unittest.TestCase):
             )
             model = FakeModel()
             app.model = model
-            app.desktop = FakeDesktop()
 
-            reply = app.handle_request("/vision What is visible?")
+            with patch.object(
+                app, "capture_screen_png", return_value=screenshot
+            ) as capture:
+                reply = app.handle_request("/vision What is visible?")
 
             self.assertEqual(reply, "A sample app window.")
+            capture.assert_called_once_with()
             self.assertEqual(
                 model.messages[-1]["content"][0],
                 {"type": "text", "text": "What is visible?"},
@@ -329,6 +352,45 @@ class AppWiringTests(unittest.TestCase):
             )
             self.assertIn("does not support images", denied.handle_request("/vision"))
             denied.history.close()
+
+            local_only = JOApp(
+                tmp,
+                config=Config(Path(tmp) / "config.json"),
+                enable_desktop=True,
+                history_db_path=str(Path(tmp) / "h3.db"),
+            )
+            local_only.model = GenieXAdapter(
+                "qualcomm/Qwen3-VL-4B-Instruct",
+                base_url="https://models.example.com",
+            )
+            with patch.object(local_only, "capture_screen_png") as capture:
+                self.assertIn(
+                    "only to a local GenieX endpoint",
+                    local_only.handle_request("/vision"),
+                )
+                capture.assert_not_called()
+            local_only.history.close()
+
+    def test_screen_capture_is_in_memory_and_bounded(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cfg = Config(Path(tmp) / "config.json")
+            app = JOApp(
+                tmp,
+                config=cfg,
+                enable_desktop=True,
+                history_db_path=str(Path(tmp) / "h.db"),
+            )
+            sample = Image.new("RGB", (2560, 1440), "blue")
+            with patch("PIL.ImageGrab.grab", return_value=sample) as grab:
+                png = app.capture_screen_png()
+
+            grab.assert_called_once_with(all_screens=True)
+            with Image.open(io.BytesIO(png)) as captured:
+                self.assertLessEqual(captured.width, 1920)
+                self.assertLessEqual(captured.height, 1080)
+            app.history.close()
 
     def test_handle_request_records_history_and_clears_into_new_session(self) -> None:
         class FakeModel:

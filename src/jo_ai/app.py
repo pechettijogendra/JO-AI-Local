@@ -16,6 +16,7 @@ import logging
 import re
 import sys
 import threading
+from io import BytesIO
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -210,6 +211,20 @@ class JOApp:
         if not self.desktop:
             return None
         return self.desktop.capture_active_window()
+
+    def capture_screen_png(self) -> bytes:
+        if not self.enable_desktop:
+            raise PermissionError("Screen access is disabled.")
+        try:
+            from PIL import ImageGrab
+
+            image = ImageGrab.grab(all_screens=True)
+            image.thumbnail((1920, 1080))
+            buffer = BytesIO()
+            image.save(buffer, format="PNG")
+            return buffer.getvalue()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Could not capture the desktop: {exc}") from exc
 
     # ---------- Main request handler ----------
 
@@ -587,6 +602,7 @@ Notch commands (Ctrl+J to show/hide):
   /window     Describe active window
   /elements   List UI elements on screen
   /screen     Capture active window
+  /vision     Ask the local VLM about the desktop
   /clear      Clear conversation memory
   /help       Show this help
 
@@ -665,10 +681,10 @@ shows one approval preview before it runs; use Stop to cancel the remaining step
             return "❌ Screen images are sent only to a local GenieX endpoint."
 
         try:
-            image = self.capture_active_window_png()
+            image = self.capture_screen_png()
         except Exception as exc:  # noqa: BLE001
-            logger.error("Could not capture active window for visual analysis: %s", exc)
-            return f"❌ Could not capture the active window: {exc}"
+            logger.error("Could not capture desktop for visual analysis: %s", exc)
+            return f"❌ Could not capture the desktop: {exc}"
 
         question = prompt or "Describe the visible app window and its important controls."
         image_url = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
