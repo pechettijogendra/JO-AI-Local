@@ -20,7 +20,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Callable, Optional
 
-from jo_ai.models.geniex_adapter import GenieXAdapter
+from jo_ai.models.geniex_adapter import GenieXAdapter, build_user_content
 from jo_ai.agent.session import SessionMemory, ContextBuilder
 from jo_ai.agent.config import Config
 from jo_ai.agent.history import ChatHistory
@@ -166,8 +166,11 @@ class JOApp:
             if cfg is not None:
                 cfg.set("workspace", str(path))
 
-    def _remember(self, role: str, content: str) -> None:
-        """Add to in-memory turns and best-effort SQLite history."""
+    def _remember(self, role: str, content: str) -> str | None:
+        """Add to in-memory turns and best-effort SQLite history.
+
+        Returns the persisted history message ID (or None).
+        """
         try:
             self.memory.add(role, content)
         except Exception:  # noqa: BLE001
@@ -175,9 +178,18 @@ class JOApp:
         history = getattr(self, "history", None)
         if history is not None:
             try:
-                history.record(role, content)
+                return history.record(role, content)
             except Exception:  # noqa: BLE001
                 logger.exception("Could not record message to history database.")
+        return None
+
+    def _drop_history_message(self, message_id: str | None) -> None:
+        history = getattr(self, "history", None)
+        if history is not None and message_id:
+            try:
+                history.delete_message(message_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not remove failed message from history.")
 
     # ---------- Voice ----------
 
@@ -226,10 +238,56 @@ class JOApp:
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"Could not capture the desktop: {exc}") from exc
 
+    # ---------- Local inference status ----------
+
+    def list_models(self) -> list[str]:
+        """List models currently served by the local GenieX server."""
+        try:
+            return self.model.list_models()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Could not list GenieX models: %s", exc)
+            return []
+
+    def health(self) -> dict:
+        """Non-blocking GenieX connection/model status for UIs."""
+        checker = getattr(self.model, "health", None)
+        if callable(checker):
+            return checker()
+        return {
+            "ok": getattr(self.model, "is_local_endpoint", False),
+            "base_url": getattr(self.model, "base_url", ""),
+            "model_id": self.model_id,
+            "models": [],
+            "model_loaded": None,
+            "vision": bool(self.model.supports_images()),
+            "error": None,
+        }
+
+    def test_connection(self) -> dict:
+        """Connection test used by the Settings UI (never loads a model)."""
+        tester = getattr(self.model, "test_connection", None)
+        if callable(tester):
+            return tester()
+        status = self.health()
+        status.setdefault("message", status.get("error") or "OK")
+        return status
+
     # ---------- Main request handler ----------
 
-    def handle_request(self, user_input: str) -> str:
-        """Process a user request and return a response."""
+    def handle_request(
+        self,
+        user_input: str,
+        *,
+        images: list[str] | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Process a user request and return a response.
+
+        Optional *images* attach local image files / data URLs to the current
+        user turn for GenieX VLM models. When *on_delta* is given the reply is
+        streamed incrementally through it; *cancel_event* stops generation.
+        """
         user_input = user_input.strip()
         if not user_input:
             return "Please type a request."
@@ -281,15 +339,26 @@ class JOApp:
                 return reply
 
         # 2. Build messages: clean system prompt + workspace context + history
-        self._remember("user", user_input)
+        user_msg_id = self._remember("user", user_input)
         system_prompt = self._build_chat_prompt(user_input)
         messages = self.memory.as_messages(system_prompt)
+        if images:
+            try:
+                messages[-1] = {
+                    "role": "user",
+                    "content": build_user_content(user_input, images),
+                }
+            except ValueError as exc:
+                self.memory.messages.pop()
+                self._drop_history_message(user_msg_id)
+                return f"❌ Image error: {exc}"
 
         try:
-            reply = self.model.chat(messages, max_tokens=512)
+            reply = self._generate(messages, on_delta=on_delta, cancel_event=cancel_event)
         except Exception as exc:  # noqa: BLE001
             logger.error("Model request failed: %s", exc)
             self.memory.messages.pop()  # drop failed user turn
+            self._drop_history_message(user_msg_id)
             return f"❌ Model error: {exc}"
 
         reply = (reply or "").strip()
@@ -307,6 +376,83 @@ class JOApp:
         self._remember("assistant", reply)
         if self.enable_voice:
             self.speak(reply)
+        return reply
+
+    def _generate(
+        self,
+        messages: list[dict],
+        *,
+        on_delta: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Run local generation using configured sampling params.
+
+        Streaming is used whenever the caller supplies a delta callback or a
+        cancel event and the adapter supports it.
+        """
+        params = self.config.generation_params
+        if on_delta is not None or cancel_event is not None:
+            streamer = getattr(self.model, "chat_stream", None)
+            if callable(streamer):
+                return streamer(
+                    messages,
+                    max_tokens=params["max_tokens"],
+                    temperature=params["temperature"],
+                    on_delta=on_delta,
+                    cancel_event=cancel_event,
+                )
+        return self.model.chat(
+            messages,
+            max_tokens=params["max_tokens"],
+            temperature=params["temperature"],
+        )
+
+    def ask_about_images(
+        self,
+        question: str,
+        images: list[str],
+        *,
+        on_delta: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        use_memory: bool = True,
+    ) -> str:
+        """Ask the local VLM about one or more local image files.
+
+        Images are sent only to a loopback GenieX endpoint. Raises RuntimeError
+        on unsupported model / non-local endpoint so callers can surface it.
+        """
+        question = (question or "").strip() or "Describe what is shown in this image."
+        if not images:
+            raise ValueError("No images supplied.")
+        if not self.model.supports_images():
+            raise RuntimeError(
+                "The selected model does not support images. Select a GenieX VLM "
+                "such as qualcomm/Qwen3-VL-4B-Instruct."
+            )
+        if not getattr(self.model, "is_local_endpoint", False):
+            raise RuntimeError("Images are sent only to a local GenieX endpoint.")
+
+        content = build_user_content(question, images)
+        if use_memory:
+            messages = self.memory.as_messages(self._build_chat_prompt(question))
+            messages.append({"role": "user", "content": content})
+        else:
+            messages = [
+                {
+                    "role": "system",
+                    "content": "You are JO AI, a local assistant that analyses screenshots accurately and concisely.",
+                },
+                {"role": "user", "content": content},
+            ]
+
+        reply = (self._generate(messages, on_delta=on_delta, cancel_event=cancel_event) or "").strip()
+        if not reply:
+            reply = "(No response from local model.)"
+        if use_memory:
+            self._remember("user", question)
+            self._remember("assistant", reply)
+            if self.enable_voice:
+                self.speak(reply)
         return reply
 
     # ---------- Deterministic local intents ----------
@@ -712,7 +858,7 @@ shows one approval preview before it runs; use Stop to cancel the remaining step
         return reply
 
 
-def run_console(workspace_root: str, model_id: str = "ai-hub-models/Qwen3-0.6B") -> None:
+def run_console(workspace_root: str, model_id: str = "qualcomm/Qwen3-VL-4B-Instruct") -> None:
     """Run a simple console chat loop."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

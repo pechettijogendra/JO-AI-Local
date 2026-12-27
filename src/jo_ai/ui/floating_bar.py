@@ -198,6 +198,7 @@ class FloatingBar(QFrame):
         self._thread = QThread(self)
         self._worker = _Worker(app_core)
         self._worker.moveToThread(self._thread)
+        self._thread.finished.connect(self._worker.deleteLater)
         self._worker.finished.connect(self._on_request_finished)
         self._worker.voice_finished.connect(self._on_voice_finished)
         self._thread.start()
@@ -1112,10 +1113,19 @@ class FloatingBar(QFrame):
         draw_glass_panel(painter, QRectF(self.rect()), RADIUS_XL)
         super().paintEvent(event)
 
+    def shutdown(self) -> None:
+        if self._thread.isRunning():
+            if self._voice_listening:
+                self._voice_cancel_event.set()
+            task_controller = getattr(self.app_core, "task_controller", None)
+            if task_controller is not None:
+                task_controller.cancel()
+            self._collapse_timer.stop()
+            self.guide.clear()
+            self.cursor_overlay.close()
+            self._thread.quit()
+            self._thread.wait()
+
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        if self._voice_listening:
-            self._voice_cancel_event.set()
-        self.cursor_overlay.close()
-        self._thread.quit()
-        self._thread.wait(2000)
+        self.shutdown()
         super().closeEvent(event)

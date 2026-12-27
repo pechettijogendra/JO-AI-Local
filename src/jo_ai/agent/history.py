@@ -70,6 +70,14 @@ class ChatHistory:
     def sessions(self) -> list[dict[str, Any]]:
         return self.db.list_sessions()
 
+    def delete_message(self, message_id: str | None) -> None:
+        if not message_id:
+            return
+        try:
+            self.db.delete_message(message_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not delete failed history message.")
+
     def record_action(
         self,
         tool_name: str,

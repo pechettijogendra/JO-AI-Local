@@ -110,6 +110,7 @@ def main() -> None:
     finally:
         hotkey.stop()
         activity_monitor.stop()
+        capsule.shutdown()
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ from urllib.error import HTTPError, URLError
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtWidgets import QApplication
+
 from jo_ai.agent.config import Config
 from jo_ai.agent.history import ChatHistory
 from jo_ai.app import JOApp
@@ -24,7 +26,7 @@ from jo_ai.security.path_guard import (
     safe_join,
     validate_no_symlink_escape,
 )
-from jo_ai.ui.floating_bar import apply_core_settings
+from jo_ai.ui.floating_bar import FloatingBar, apply_core_settings
 
 
 class _FakeResponse:
@@ -283,6 +285,24 @@ class HistoryTests(unittest.TestCase):
 
 
 class AppWiringTests(unittest.TestCase):
+    def test_capsule_shutdown_stops_worker_thread(self) -> None:
+        qt_app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            core = JOApp(
+                tmp,
+                config=Config(Path(tmp) / "config.json"),
+                history_db_path=str(Path(tmp) / "h.db"),
+            )
+            capsule = FloatingBar(core)
+            self.assertTrue(capsule._thread.isRunning())
+
+            capsule.shutdown()
+
+            self.assertFalse(capsule._thread.isRunning())
+            capsule.close()
+            core.history.close()
+        self.assertIsInstance(qt_app, QApplication)
+
     def test_vision_command_sends_ephemeral_image_only_to_local_vlm(self) -> None:
         screenshot = b"\x89PNG\r\n\x1a\nsynthetic"
 

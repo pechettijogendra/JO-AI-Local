@@ -93,6 +93,11 @@ class Database:
         )
         self._conn.commit()
 
+    def delete_message(self, message_id: str) -> None:
+        """Remove one message (used when a turn fails before completion)."""
+        self._conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+        self._conn.commit()
+
     def get_messages(self, session_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC",
