@@ -162,6 +162,25 @@ def check_server() -> list[str]:
     return issues
 
 
+def check_optional_packages() -> None:
+    """Informational check for the web dashboard / vision / offline voice stack."""
+    import importlib.util
+
+    print("\nOptional feature packages:")
+    groups = {
+        "Dashboard (FastAPI)": ["fastapi", "uvicorn", "multipart"],
+        "Screen capture (MSS)": ["mss", "numpy", "PIL"],
+        "Offline voice (Whisper)": ["sounddevice", "faster_whisper", "ctranslate2"],
+    }
+    for label, modules in groups.items():
+        states = []
+        for module in modules:
+            installed = importlib.util.find_spec(module) is not None
+            states.append(f"{module}={'OK' if installed else 'missing'}")
+        print(f"  {label}: " + ", ".join(states))
+    print("  Install everything with: python -m pip install -e .[web]")
+
+
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -177,6 +196,7 @@ def main() -> None:
     all_issues.extend(check_python())
     all_issues.extend(check_geniex_cli())
     all_issues.extend(list_models())
+    check_optional_packages()
     all_issues.extend(check_server())
 
     print("\n" + "=" * 60)

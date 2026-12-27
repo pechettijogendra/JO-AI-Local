@@ -11,6 +11,7 @@ Design:
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 import threading
@@ -20,6 +21,7 @@ from typing import Callable, Optional
 from jo_ai.models.geniex_adapter import GenieXAdapter
 from jo_ai.agent.session import SessionMemory, ContextBuilder
 from jo_ai.agent.config import Config
+from jo_ai.agent.history import ChatHistory
 from jo_ai.agent.task_control import TaskController
 from jo_ai.tools.filesystem import workspace_tree
 from jo_ai.tools.write_tool import WriteTool
@@ -29,6 +31,8 @@ from jo_ai.desktop_uia import DesktopUIA, HAS_UIA
 from jo_ai.actions import ActionExecutor
 from jo_ai.voice.tts import speak, stop_speech
 from jo_ai.voice.stt import listen_once
+
+logger = logging.getLogger("jo_ai.app")
 
 ACTION_KEYWORDS = (
     "create", "write", "make a file", "make a script", "generate a file",
@@ -46,7 +50,7 @@ class JOApp:
     def __init__(
         self,
         workspace_root: str,
-        model_id: str = "ai-hub-models/Qwen3-0.6B",
+        model_id: str | None = None,
         journal_path: str | None = None,
         enable_voice: bool = False,
         enable_desktop: bool = False,
@@ -55,11 +59,13 @@ class JOApp:
         task_controller: Optional[TaskController] = None,
         step_callback: Optional[Callable[[str], None]] = None,
         enable_microphone: bool = True,
+        history: Optional[ChatHistory] = None,
+        history_db_path: str | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve(strict=False)
-        self.model_id = model_id
-        self.enable_voice = enable_voice
         self.config = config or Config()
+        self.model_id = model_id or str(self.config.get("model_id") or "qualcomm/Qwen3-VL-4B-Instruct")
+        self.enable_voice = enable_voice
         self.enable_desktop = enable_desktop and bool(self.config.get("screen_permission", True))
         self.enable_microphone = enable_microphone
         self.task_controller = task_controller or TaskController(
@@ -67,9 +73,18 @@ class JOApp:
         )
         self.step_callback = step_callback
 
-        self.model = GenieXAdapter(model_id=model_id)
+        self.model = self._make_adapter(self.model_id)
         self.memory = SessionMemory(max_turns=6)
         self.context = ContextBuilder(str(self.workspace_root))
+        self.journal_path = journal_path
+
+        self.history: Optional[ChatHistory] = history
+        if self.history is None:
+            try:
+                self.history = ChatHistory(history_db_path)
+            except Exception:  # noqa: BLE001
+                logger.exception("Chat history database unavailable; continuing in memory only.")
+                self.history = None
 
         self.write_tool = WriteTool(str(self.workspace_root), journal_path=journal_path)
         self.terminal = TerminalTool(str(self.workspace_root))
@@ -92,6 +107,75 @@ class JOApp:
             step_callback=step_callback,
             action_delay=self.config.action_delay,
         )
+
+    # ---------- Configuration / lifecycle ----------
+
+    def _make_adapter(self, model_id: str) -> GenieXAdapter:
+        """Create the local GenieX adapter from current config values."""
+        params = self.config.generation_params
+        return GenieXAdapter(
+            model_id=model_id,
+            base_url=self.config.geniex_url,
+            timeout=self.config.geniex_timeout,
+            temperature=params["temperature"],
+            top_p=params.get("top_p"),
+            top_k=params.get("top_k"),
+            max_tokens=params["max_tokens"],
+        )
+
+    def reload_model(self, model_id: str | None = None, *, save: bool = True) -> None:
+        """Rebuild the GenieX adapter (server URL, timeout, sampling params)."""
+        model_id = (model_id or self.model_id or "").strip()
+        if not model_id:
+            raise ValueError("Model ID cannot be empty.")
+        self.model_id = model_id
+        self.model = self._make_adapter(model_id)
+        if save:
+            cfg = getattr(self, "config", None)
+            if cfg is not None and model_id != cfg.get("model_id"):
+                cfg.set("model_id", model_id)
+
+    def reload_inference_settings(self) -> None:
+        """Rebuild the adapter after URL/timeout/generation settings changed."""
+        if getattr(self, "model_id", ""):
+            self.model = self._make_adapter(self.model_id)
+
+    def set_workspace(self, workspace_root: str, *, save: bool = True) -> None:
+        """Switch workspace and rebind file, terminal and git tools safely."""
+        path = Path(workspace_root).resolve(strict=False)
+        if not path.is_dir():
+            raise ValueError(f"Workspace folder does not exist: {workspace_root}")
+        self.workspace_root = path
+        self.write_tool = WriteTool(str(path), journal_path=getattr(self, "journal_path", None))
+        self.terminal = TerminalTool(str(path))
+        self.git = GitTools(str(path))
+        self.action_executor.write_tool = self.write_tool
+        self.action_executor.terminal = self.terminal
+        self.action_executor.git = self.git
+        self.context = ContextBuilder(str(path))
+        self.memory.clear()
+        if self.history is not None:
+            try:
+                self.history.record("system", f"Workspace switched to {path}")
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not record workspace switch.")
+        if save:
+            cfg = getattr(self, "config", None)
+            if cfg is not None:
+                cfg.set("workspace", str(path))
+
+    def _remember(self, role: str, content: str) -> None:
+        """Add to in-memory turns and best-effort SQLite history."""
+        try:
+            self.memory.add(role, content)
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not add message to session memory.")
+        history = getattr(self, "history", None)
+        if history is not None:
+            try:
+                history.record(role, content)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not record message to history database.")
 
     # ---------- Voice ----------
 
@@ -149,13 +233,18 @@ class JOApp:
             return self._capture_screen()
         if low in {"/clear", "/new"}:
             self.memory.clear()
+            if getattr(self, "history", None) is not None:
+                try:
+                    self.history.start_session(workspace_root=str(self.workspace_root))
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not start a new history session.")
             return "🧹 Conversation cleared."
 
         # 1. Try deterministic local intents first (reliable on small models)
         deterministic = self._deterministic_action(user_input)
         if deterministic is not None:
-            self.memory.add("user", user_input)
-            self.memory.add("assistant", deterministic)
+            self._remember("user", user_input)
+            self._remember("assistant", deterministic)
             if self.enable_voice:
                 self.speak(deterministic)
             return deterministic
@@ -166,21 +255,22 @@ class JOApp:
                 return "Desktop automation is unavailable. Enable screen access and install the Windows UI Automation dependencies."
             actions = self.action_executor.parse_actions(self._propose_action(user_input))[:5]
             if actions:
-                self.memory.add("user", user_input)
+                self._remember("user", user_input)
                 reply = "\n".join(self.action_executor.execute_batch(actions))
-                self.memory.add("assistant", reply)
+                self._remember("assistant", reply)
                 if self.enable_voice:
                     self.speak(reply)
                 return reply
 
         # 2. Build messages: clean system prompt + workspace context + history
-        self.memory.add("user", user_input)
+        self._remember("user", user_input)
         system_prompt = self._build_chat_prompt(user_input)
         messages = self.memory.as_messages(system_prompt)
 
         try:
             reply = self.model.chat(messages, max_tokens=512)
         except Exception as exc:  # noqa: BLE001
+            logger.error("Model request failed: %s", exc)
             self.memory.messages.pop()  # drop failed user turn
             return f"❌ Model error: {exc}"
 
@@ -196,7 +286,7 @@ class JOApp:
                 results = self.action_executor.execute_batch(actions[:5])
                 reply = reply + "\n\n" + "\n".join(results)
 
-        self.memory.add("assistant", reply)
+        self._remember("assistant", reply)
         if self.enable_voice:
             self.speak(reply)
         return reply

@@ -71,6 +71,46 @@ PANEL_W, PANEL_H = 480, 460
 EXPANDED_W, EXPANDED_H = PANEL_W, PILL_H + PANEL_H
 
 
+def apply_core_settings(
+    core,
+    cfg,
+    *,
+    workspace: str,
+    model: str,
+    voice_tts: bool,
+    microphone: bool,
+    action_speed: str,
+    cursor_speed: str,
+    custom_instructions: str,
+    pause_on_user_input: bool,
+) -> None:
+    """Apply settings from the notch dialog to the running JOApp core.
+
+    Safe when the workspace field is empty or invalid: existing workspace and
+    tools stay untouched instead of crashing or rebinding to a bad path.
+    """
+    if workspace and Path(workspace).is_dir():
+        core.set_workspace(workspace)
+    model = (model or "").strip()
+    if model and model != getattr(core, "model_id", ""):
+        core.reload_model(model)
+    core.enable_voice = bool(voice_tts)
+    core.enable_microphone = bool(microphone)
+    if cfg is not None:
+        cfg.set("action_speed", action_speed.lower())
+        cfg.set("cursor_speed", cursor_speed.lower())
+        cfg.set("custom_instructions", (custom_instructions or "").strip())
+        cfg.set("pause_on_user_input", bool(pause_on_user_input))
+        cfg.set("model_id", core.model_id)
+        cfg.set("workspace", str(core.workspace_root))
+        cfg.set("voice_tts", bool(core.enable_voice))
+        cfg.set("microphone_permission", bool(core.enable_microphone))
+    if hasattr(core, "action_executor"):
+        core.action_executor.action_delay = cfg.action_delay if cfg is not None else 0.0
+    if hasattr(core, "task_controller"):
+        core.task_controller.pause_on_user_input = bool(pause_on_user_input)
+
+
 class _Worker(QObject):
     """Runs JOApp.handle_request on a background thread."""
 
@@ -1045,41 +1085,19 @@ class FloatingBar(QFrame):
         cancel_btn.clicked.connect(dialog.reject)
 
         def _save() -> None:
-            ws = workspace_edit.text().strip()
-            if ws and Path(ws).is_dir():
-                from jo_ai.tools.write_tool import WriteTool
-                from jo_ai.tools.terminal import TerminalTool
-                from jo_ai.tools.git_tools import GitTools
-                from jo_ai.agent.session import ContextBuilder
-                from jo_ai.models.geniex_adapter import GenieXAdapter
-                core = self.app_core
-                core.workspace_root = Path(ws).resolve(strict=False)
-                core.write_tool = WriteTool(str(core.workspace_root))
-                core.terminal = TerminalTool(str(core.workspace_root))
-                core.git = GitTools(str(core.workspace_root))
-                core.action_executor.write_tool = core.write_tool
-                core.action_executor.terminal = core.terminal
-                core.action_executor.git = core.git
-                core.context = ContextBuilder(str(core.workspace_root))
-                core.memory.clear()
-            model = model_edit.text().strip()
-            if model:
-                core.model_id = model
-                core.model = GenieXAdapter(model_id=model)
-            core.enable_voice = voice_check.isChecked()
-            core.enable_microphone = microphone_check.isChecked()
-            self.mic_btn.setEnabled(core.enable_microphone)
-            if cfg:
-                cfg.set("action_speed", speed_combo.currentText().lower())
-                cfg.set("cursor_speed", cursor_speed_combo.currentText().lower())
-                cfg.set("custom_instructions", custom_edit.toPlainText().strip())
-                cfg.set("pause_on_user_input", pause_check.isChecked())
-                cfg.set("model_id", core.model_id)
-                cfg.set("workspace", str(core.workspace_root))
-                cfg.set("voice_tts", core.enable_voice)
-                cfg.set("microphone_permission", core.enable_microphone)
-                core.action_executor.action_delay = cfg.action_delay
-                core.task_controller.pause_on_user_input = pause_check.isChecked()
+            apply_core_settings(
+                self.app_core,
+                cfg,
+                workspace=workspace_edit.text().strip(),
+                model=model_edit.text().strip(),
+                voice_tts=voice_check.isChecked(),
+                microphone=microphone_check.isChecked(),
+                action_speed=speed_combo.currentText().lower(),
+                cursor_speed=cursor_speed_combo.currentText().lower(),
+                custom_instructions=custom_edit.toPlainText(),
+                pause_on_user_input=pause_check.isChecked(),
+            )
+            self.mic_btn.setEnabled(self.app_core.enable_microphone)
             self.add_assistant_message("⚙️ Settings applied.")
             dialog.accept()
 

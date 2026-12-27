@@ -51,6 +51,7 @@ def safe_join(workspace_root: str | Path, user_path: str) -> Path:
             f"Path escapes workspace root: {user_path}"
         ) from exc
 
+    validate_no_symlink_escape(resolved, root)
     return resolved
 
 
@@ -65,13 +66,41 @@ def is_within_workspace(workspace_root: str | Path, target: str | Path) -> bool:
         return False
 
 
-def validate_no_symlink_escape(path: Path) -> None:
-    """Raise if any parent of *path* is a symlink pointing outside workspace."""
-    current = path
-    while current != current.parent:
-        if current.is_symlink():
-            link_target = current.resolve(strict=False)
-            # We already ensured resolved path is inside workspace via safe_join,
-            # but double-check the symlink target itself.
-            yield_check = None  # placeholder for clarity
-        current = current.parent
+def validate_no_symlink_escape(
+    path: str | Path, workspace_root: str | Path | None = None
+) -> None:
+    """Raise PathGuardError if *path* or any ancestor is a symlink escaping root.
+
+    When *workspace_root* is provided, every symlink component must resolve
+    inside it. Without a root, any symlink component is treated as unsafe.
+    """
+    target = Path(path)
+    root = Path(workspace_root).resolve(strict=False) if workspace_root is not None else None
+
+    current = target
+    checked: set[Path] = set()
+    while True:
+        if current in checked:
+            break
+        checked.add(current)
+        try:
+            is_link = current.is_symlink()
+        except OSError:
+            is_link = False
+        if is_link:
+            try:
+                resolved = current.resolve(strict=False)
+            except OSError as exc:
+                raise PathGuardError(f"Could not resolve symlink: {current}") from exc
+            if root is None:
+                raise PathGuardError(f"Symlink not allowed: {current}")
+            try:
+                resolved.relative_to(root)
+            except ValueError as exc:
+                raise PathGuardError(
+                    f"Symlink escapes workspace root: {current} -> {resolved}"
+                ) from exc
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent

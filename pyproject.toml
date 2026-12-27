@@ -1,8 +1,26 @@
 [project]
 name = "jo-ai"
-version = "0.1.0"
-description = "Local-first desktop coding assistant for Windows ARM64"
+version = "0.2.0"
+description = "Local-first desktop AI assistant for Windows ARM64 powered by Qualcomm GenieX"
 requires-python = ">=3.12"
+dependencies = [
+    "PySide6>=6.6",
+    "Pillow>=10.0",
+    "pynput>=1.7",
+    "pywin32>=306; sys_platform == 'win32'",
+    "uiautomation>=2.0; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+web = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "python-multipart>=0.0.9",
+    "mss>=9.0",
+    "numpy>=1.26",
+    "sounddevice>=0.4.6",
+    "faster-whisper>=1.0",
+]
 
 [build-system]
 requires = ["setuptools>=61.0"]
