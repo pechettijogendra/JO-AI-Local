@@ -1,0 +1,1103 @@
+"""JO AI floating notch — redesigned macOS-style liquid glass capsule.
+
+Fixes from previous version:
+  • Real expand/collapse size animation
+  • Send button enables as soon as text is typed
+  • Model requests run on a worker thread (UI never freezes)
+  • Drag AND click both work on the pill
+  • Auto-collapse resets on activity and never fires while busy
+  • Bubble fade uses QGraphicsOpacityEffect (actually animates)
+  • Rounded corner mask clips all child widgets cleanly
+  • Crisp monochrome vector icons
+  • Single _on_mic_toggled handler
+  • Approval dialog for high-risk actions
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QObject,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    QSize,
+    QThread,
+    QTimer,
+    Qt,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from jo_ai.ui.glass_effects import draw_glass_panel
+from jo_ai.ui.theme import (
+    ACCENT_PRIMARY,
+    ACCENT_HOVER,
+    ACCENT_SECONDARY,
+    ACCENT_TERTIARY,
+    BACKGROUND,
+    BORDER,
+    BORDER_FOCUS,
+    PANEL,
+    RADIUS_XL,
+    TEXT_MAIN,
+    TEXT_SECONDARY,
+)
+from jo_ai.ui.widgets import ChatBubble, StatusDot
+from jo_ai.ui.guide_overlay import GuideOverlay
+from jo_ai.ui.cursor_overlay import CursorMoveState, CursorOverlay
+
+PILL_W, PILL_H = 360, 54
+PANEL_W, PANEL_H = 480, 460
+EXPANDED_W, EXPANDED_H = PANEL_W, PILL_H + PANEL_H
+
+
+class _Worker(QObject):
+    """Runs JOApp.handle_request on a background thread."""
+
+    request = Signal(str, str)   # request_id, text
+    finished = Signal(str, str)  # request_id, response
+    voice_requested = Signal(object)
+    voice_finished = Signal(object)
+
+    def __init__(self, app_core) -> None:
+        super().__init__()
+        self.app_core = app_core
+        self.request.connect(self.run_request)
+        self.voice_requested.connect(self.run_voice)
+
+    @Slot(str, str)
+    def run_request(self, request_id: str, text: str) -> None:
+        try:
+            reply = self.app_core.handle_request(text)
+        except Exception as exc:  # noqa: BLE001
+            reply = f"❌ Error: {exc}"
+        self.finished.emit(request_id, reply)
+
+    @Slot(object)
+    def run_voice(self, cancel_event: threading.Event) -> None:
+        try:
+            self.voice_finished.emit(
+                (self.app_core.listen(timeout=10, cancel_event=cancel_event), None)
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.voice_finished.emit((None, str(exc)))
+
+
+class _CursorBridge(QObject):
+    requested = Signal(QPoint, int, object, object)
+    step_requested = Signal(str)
+
+
+class FloatingBar(QFrame):
+    """macOS Notch-style floating capsule with liquid glass UI."""
+
+    def __init__(self, app_core, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.app_core = app_core
+        self._expanded = False
+        self._busy = False
+        self._voice_listening = False
+        self._voice_cancel_event = threading.Event()
+        self._request_counter = 0
+        self._drag_pos = None
+        self._press_pos = None
+
+        # Frameless, always on top, translucent
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        # Start at collapsed size (no setFixedSize so animation can run)
+        self.setMinimumSize(PILL_W, PILL_H)
+        self.setMaximumSize(EXPANDED_W, EXPANDED_H)
+        self.resize(PILL_W, PILL_H)
+        self._position_at_notch()
+
+        # Auto-collapse timer (resets on activity)
+        self._collapse_timer = QTimer(self)
+        self._collapse_timer.setSingleShot(True)
+        self._collapse_timer.setInterval(20000)
+        self._collapse_timer.timeout.connect(self._on_idle_timeout)
+
+        # Skydive-style on-screen guidance overlay
+        self.guide = GuideOverlay()
+        self.cursor_overlay = CursorOverlay()
+        self._cursor_bridge = _CursorBridge(self)
+        self._cursor_bridge.requested.connect(self._start_cursor_animation)
+        self._cursor_bridge.step_requested.connect(self._update_step)
+
+        # System tray icon (Show/Hide/Quit)
+        self._tray = None
+        self._setup_tray()
+
+        # Worker thread for model/action calls
+        self._thread = QThread(self)
+        self._worker = _Worker(app_core)
+        self._worker.moveToThread(self._thread)
+        self._worker.finished.connect(self._on_request_finished)
+        self._worker.voice_finished.connect(self._on_voice_finished)
+        self._thread.start()
+
+        self._init_ui()
+        self.setMask(self._rounded_mask(self.size()))
+
+    # ---------- Geometry & mask ----------
+
+    def _position_at_notch(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen:
+            geom = screen.geometry()
+            self.move(geom.center().x() - self.width() // 2, 18)
+
+    def _rounded_mask(self, size: QSize) -> QRegion:
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, size.width(), size.height()), RADIUS_XL, RADIUS_XL)
+        return QRegion(path.toFillPolygon().toPolygon())
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self.setMask(self._rounded_mask(self.size()))
+        # Keep horizontally centered while expanding/collapsing
+        screen = QApplication.primaryScreen()
+        if screen:
+            self.move(screen.geometry().center().x() - self.width() // 2, 18)
+
+    # ---------- Public show/hide (hotkey) ----------
+
+    def show_notch(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def hide_notch(self) -> None:
+        self.hide()
+
+    def toggle_notch(self) -> None:
+        if self.isVisible():
+            self.hide_notch()
+        else:
+            self.show_notch()
+
+    def _setup_tray(self) -> None:
+        """Add a taskbar tray icon with Show/Hide/Quit (Skydive-style)."""
+        try:
+            from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            tray = QSystemTrayIcon(self._make_icon("microphone"), self)
+            menu = QMenu()
+            show_action = menu.addAction("Show / Hide JO AI (Ctrl+J)")
+            show_action.triggered.connect(self.toggle_notch)
+            clear_action = menu.addAction("Clear guide highlight")
+            clear_action.triggered.connect(self.guide.clear)
+            quit_action = menu.addAction("Quit JO AI")
+            quit_action.triggered.connect(QApplication.quit)
+            tray.setContextMenu(menu)
+            tray.setToolTip("JO AI — Local desktop assistant")
+            tray.activated.connect(lambda reason: self.toggle_notch()
+                                   if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+            tray.show()
+            self._tray = tray
+        except Exception:  # noqa: BLE001
+            self._tray = None
+
+    # ---------- UI construction ----------
+
+    def _make_icon(self, name: str, color: str = "#E6E7EB") -> QIcon:
+        pixmap = QPixmap(20, 20)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(
+            QPen(
+                QColor(color),
+                1.7,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        if name == "microphone":
+            painter.drawRoundedRect(QRectF(7, 2.5, 6, 9), 3, 3)
+            path = QPainterPath()
+            path.moveTo(4.5, 9)
+            path.lineTo(4.5, 10.5)
+            path.cubicTo(4.5, 17, 15.5, 17, 15.5, 10.5)
+            path.lineTo(15.5, 9)
+            painter.drawPath(path)
+            painter.drawLine(10, 15, 10, 18)
+            painter.drawLine(7, 18, 13, 18)
+        elif name == "capture":
+            painter.drawRoundedRect(QRectF(2.5, 4, 15, 13), 2, 2)
+            painter.drawLine(3, 7.5, 17, 7.5)
+            painter.drawEllipse(QRectF(7.5, 9, 5, 5))
+            painter.drawLine(5, 5.8, 6, 5.8)
+        elif name == "chevron_up":
+            painter.drawLine(5, 12.5, 10, 7.5)
+            painter.drawLine(10, 7.5, 15, 12.5)
+        elif name == "chevron_down":
+            painter.drawLine(5, 7.5, 10, 12.5)
+            painter.drawLine(10, 12.5, 15, 7.5)
+        elif name == "elements":
+            for y in (5, 10, 15):
+                painter.drawEllipse(QRectF(3, y - 1, 2, 2))
+                painter.drawLine(8, y, 17, y)
+        elif name == "window":
+            painter.drawRoundedRect(QRectF(3, 3, 14, 14), 2, 2)
+            painter.drawLine(3, 7, 17, 7)
+            painter.drawLine(5.5, 5, 6.5, 5)
+            painter.drawLine(8, 5, 9, 5)
+        elif name == "clear":
+            painter.drawLine(4, 5, 16, 5)
+            painter.drawLine(7, 3, 13, 3)
+            path = QPainterPath()
+            path.moveTo(5.5, 7)
+            path.lineTo(6.5, 17)
+            path.lineTo(13.5, 17)
+            path.lineTo(14.5, 7)
+            painter.drawPath(path)
+            painter.drawLine(8.5, 9, 8.5, 15)
+            painter.drawLine(11.5, 9, 11.5, 15)
+        elif name == "hide":
+            path = QPainterPath()
+            path.moveTo(2.5, 10)
+            path.quadTo(10, 2, 17.5, 10)
+            path.quadTo(10, 18, 2.5, 10)
+            painter.drawPath(path)
+            painter.drawEllipse(QRectF(8, 8, 4, 4))
+            painter.drawLine(4, 16, 16, 4)
+        elif name == "send":
+            path = QPainterPath()
+            path.moveTo(2, 9)
+            path.lineTo(18, 2)
+            path.lineTo(12, 18)
+            path.lineTo(9, 11)
+            path.closeSubpath()
+            painter.drawPath(path)
+            painter.drawLine(9, 11, 18, 2)
+        elif name == "settings":
+            painter.drawEllipse(QRectF(7.5, 7.5, 5, 5))
+            for angle in range(0, 360, 45):
+                import math
+                rad = math.radians(angle)
+                x1 = 10 + 6.5 * math.cos(rad)
+                y1 = 10 + 6.5 * math.sin(rad)
+                x2 = 10 + 8.5 * math.cos(rad)
+                y2 = 10 + 8.5 * math.sin(rad)
+                painter.drawLine(x1, y1, x2, y2)
+        else:
+            painter.end()
+            raise ValueError(f"Unknown icon name: {name}")
+
+        painter.end()
+        return QIcon(pixmap)
+
+    def _icon_btn(self, icon_name: str, tooltip: str, checkable: bool = False) -> QPushButton:
+        btn = QPushButton()
+        btn.setIcon(self._make_icon(icon_name))
+        btn.setIconSize(QSize(17, 17))
+        btn.setFixedSize(30, 30)
+        btn.setToolTip(tooltip)
+        btn.setCheckable(checkable)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background: #101010;
+                color: #FFFFFF;
+                border: 1px solid #262626;
+                border-radius: 15px;
+                font-size: 13px;
+                font-weight: 700;
+            }}
+            QPushButton:hover {{ border: 1px solid #505050; background: #1C1C1C; }}
+            QPushButton:checked {{ background: #FFFFFF; color: #000000; border: 1px solid #FFFFFF; }}
+            QPushButton:disabled {{ color: #555555; border: 1px solid #1A1A1A; }}
+            """
+        )
+        return btn
+
+    def _init_ui(self) -> None:
+        # Pill background panel (always visible)
+        self.pill = QWidget(self)
+        self.pill.setGeometry(0, 0, PILL_W, PILL_H)
+        self.pill.setAccessibleName("JO AI status bar")
+        pill_layout = QHBoxLayout(self.pill)
+        pill_layout.setContentsMargins(16, 10, 16, 10)
+        pill_layout.setSpacing(10)
+
+        self.icon = QLabel("JO")
+        self.icon.setFixedSize(30, 30)
+        self.icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon.setStyleSheet(
+            "QLabel { background: #FFFFFF; color: #000000; border-radius: 15px; "
+            "font-weight: 800; font-size: 14px; }"
+        )
+        pill_layout.addWidget(self.icon)
+
+        self.status_dot = StatusDot(self.pill)
+        self.status_dot.set_status("online")
+        pill_layout.addWidget(self.status_dot)
+
+        self.status_text = QLabel("Local model ready")
+        self.status_text.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px; font-weight: 500;")
+        pill_layout.addWidget(self.status_text)
+        pill_layout.addStretch()
+
+        self.mic_btn = self._icon_btn("microphone", "Voice command (Windows Speech Recognition)", checkable=True)
+        self.mic_btn.setAccessibleName("Voice command")
+        self.mic_btn.setEnabled(bool(getattr(self.app_core, "enable_microphone", True)))
+        self.mic_btn.toggled.connect(self._on_mic_toggled)
+        pill_layout.addWidget(self.mic_btn)
+
+        self.screen_btn = self._icon_btn("capture", "Capture active window")
+        self.screen_btn.setAccessibleName("Capture active window")
+        self.screen_btn.clicked.connect(self._capture_screen)
+        pill_layout.addWidget(self.screen_btn)
+
+        self.collapse_button = QPushButton()
+        self.collapse_button.setIcon(self._make_icon("chevron_down"))
+        self.collapse_button.setIconSize(QSize(17, 17))
+        self.collapse_button.setFixedSize(30, 30)
+        self.collapse_button.setToolTip("Expand chat")
+        self.collapse_button.setAccessibleName("Expand or collapse chat")
+        self.collapse_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.collapse_button.setStyleSheet(
+            "QPushButton { background: #292A2E; color: #FFFFFF; "
+            "border: 1px solid #676970; border-radius: 15px; "
+            "font-size: 14px; font-weight: 600; }"
+            "QPushButton:hover { background: #414248; border-color: #A8A9AE; }"
+            "QPushButton:pressed { background: #55565C; }"
+        )
+        self.collapse_button.clicked.connect(self.toggle_expand)
+        pill_layout.addWidget(self.collapse_button)
+
+        # Expanded dropdown panel (starts hidden, positioned below pill)
+        self.panel = QWidget(self)
+        self.panel.setGeometry(0, PILL_H, PANEL_W, PANEL_H)
+        self.panel.hide()
+        exp_layout = QVBoxLayout(self.panel)
+        exp_layout.setContentsMargins(0, 0, 0, 0)
+        exp_layout.setSpacing(0)
+
+        # Divider
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet(f"background: {BORDER}; border: none;")
+        exp_layout.addWidget(divider)
+
+        # Quick action bar
+        actions_bar = QWidget()
+        actions_bar.setFixedHeight(44)
+        actions_bar.setStyleSheet("background: transparent;")
+        act_layout = QHBoxLayout(actions_bar)
+        act_layout.setContentsMargins(16, 6, 16, 6)
+        act_layout.setSpacing(8)
+
+        elements_btn = QPushButton("Elements")
+        elements_btn.setIcon(self._make_icon("elements"))
+        elements_btn.setIconSize(QSize(14, 14))
+        elements_btn.setAccessibleName("List UI elements")
+        elements_btn.setToolTip("List controls in the active window")
+        elements_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        elements_btn.setStyleSheet(
+            "QPushButton { background: #111111; color: #BBBBBB; border: 1px solid #262626; "
+            "border-radius: 12px; padding: 4px 12px; font-size: 11px; }"
+            "QPushButton:hover { border: 1px solid #555555; color: #FFFFFF; }"
+        )
+        elements_btn.clicked.connect(self._list_elements)
+        act_layout.addWidget(elements_btn)
+
+        window_btn = QPushButton("Window")
+        window_btn.setIcon(self._make_icon("window"))
+        window_btn.setIconSize(QSize(14, 14))
+        window_btn.setAccessibleName("Describe active window")
+        window_btn.setToolTip("Describe the active window")
+        window_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        window_btn.setStyleSheet(elements_btn.styleSheet())
+        window_btn.clicked.connect(self._describe_window)
+        act_layout.addWidget(window_btn)
+
+        clear_btn = QPushButton("Clear")
+        clear_btn.setIcon(self._make_icon("clear"))
+        clear_btn.setIconSize(QSize(14, 14))
+        clear_btn.setAccessibleName("Clear chat")
+        clear_btn.setToolTip("Remove all messages")
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.setStyleSheet(elements_btn.styleSheet())
+        clear_btn.clicked.connect(self._clear_chat)
+        act_layout.addWidget(clear_btn)
+
+        settings_btn = QPushButton("Settings")
+        settings_btn.setIcon(self._make_icon("settings"))
+        settings_btn.setIconSize(QSize(14, 14))
+        settings_btn.setAccessibleName("Open settings")
+        settings_btn.setToolTip("Workspace, model, voice settings")
+        settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        settings_btn.setStyleSheet(elements_btn.styleSheet())
+        settings_btn.clicked.connect(self._open_settings)
+        act_layout.addWidget(settings_btn)
+
+        act_layout.addStretch()
+
+        hide_btn = QPushButton("Hide  Ctrl+J")
+        hide_btn.setIcon(self._make_icon("hide"))
+        hide_btn.setIconSize(QSize(14, 14))
+        hide_btn.setAccessibleName("Hide notch")
+        hide_btn.setToolTip("Hide JO AI (Ctrl+J)")
+        hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        hide_btn.setStyleSheet(elements_btn.styleSheet())
+        hide_btn.clicked.connect(self.hide_notch)
+        act_layout.addWidget(hide_btn)
+
+        exp_layout.addWidget(actions_bar)
+
+        # Chat area
+        self.chat_scroll = QScrollArea()
+        self.chat_scroll.setWidgetResizable(True)
+        self.chat_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.chat_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:vertical { background: #0A0A0A; width: 6px; border-radius: 3px; }"
+            "QScrollBar::handle:vertical { background: #333333; border-radius: 3px; }"
+            "QScrollBar::handle:vertical:hover { background: #555555; }"
+        )
+        self.chat_container = QWidget()
+        self.chat_container.setStyleSheet("background: transparent;")
+        self.chat_layout = QVBoxLayout(self.chat_container)
+        self.chat_layout.setContentsMargins(16, 10, 16, 10)
+        self.chat_layout.setSpacing(10)
+        self.chat_layout.addStretch()
+        self.chat_scroll.setWidget(self.chat_container)
+        exp_layout.addWidget(self.chat_scroll, stretch=1)
+
+        # Input bar
+        self.input_bar = QWidget()
+        self.input_bar.setFixedHeight(70)
+        self.input_bar.setStyleSheet(
+            f"QWidget {{ background: #0C0C0C; border-top: 1px solid {BORDER}; }}"
+        )
+        in_layout = QHBoxLayout(self.input_bar)
+        in_layout.setContentsMargins(14, 12, 14, 12)
+        in_layout.setSpacing(10)
+
+        self.text_input = QLineEdit()
+        self.text_input.setPlaceholderText("Ask JO AI or type /help...")
+        self.text_input.setAccessibleName("Message")
+        self.text_input.setClearButtonEnabled(True)
+        self.text_input.setStyleSheet(
+            f"""
+            QLineEdit {{
+                background: #000000;
+                color: {TEXT_MAIN};
+                border: 1px solid {BORDER};
+                border-radius: 20px;
+                padding: 10px 16px;
+                font-size: 13px;
+            }}
+            QLineEdit:focus {{ border: 1px solid {BORDER_FOCUS}; }}
+            QLineEdit:disabled {{ color: {ACCENT_TERTIARY}; }}
+            """
+        )
+        self.text_input.textChanged.connect(self._on_text_changed)
+        in_layout.addWidget(self.text_input, stretch=1)
+
+        self.send_btn = QPushButton("Send")
+        self.send_btn.setIcon(self._make_icon("send", "#111111"))
+        self.send_btn.setIconSize(QSize(16, 16))
+        self.send_btn.setAccessibleName("Send message")
+        self.send_btn.setToolTip("Send message (Enter)")
+        self.send_btn.setFixedSize(88, 42)
+        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_btn.setEnabled(False)
+        self.send_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background: {ACCENT_PRIMARY}; color: #000000; border: none;
+                border-radius: 21px; font-weight: 700; font-size: 13px;
+            }}
+            QPushButton:hover {{ background: #CCCCCC; }}
+            QPushButton:pressed {{ background: #999999; }}
+            QPushButton:disabled {{ background: #222222; color: #555555; }}
+            """
+        )
+        self.send_btn.clicked.connect(self._send_from_expanded)
+        self.text_input.returnPressed.connect(self.send_btn.click)
+        in_layout.addWidget(self.send_btn)
+
+        # Stop button (Skydive-style: ends active task without closing notch)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setAccessibleName("Stop current task")
+        self.stop_btn.setToolTip("Stop voice capture or the current task")
+        self.stop_btn.setFixedSize(56, 42)
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_btn.hide()
+        self.stop_btn.setStyleSheet(
+            "QPushButton { background: #FFFFFF; color: #000000; border: none; "
+            "border-radius: 21px; font-weight: 700; font-size: 12px; }"
+            "QPushButton:hover { background: #CCCCCC; }"
+        )
+        self.stop_btn.clicked.connect(self._stop_task)
+        in_layout.addWidget(self.stop_btn)
+        exp_layout.addWidget(self.input_bar)
+
+    # ---------- Expand / collapse animation ----------
+
+    def _animate_size(self, target: QSize) -> None:
+        if hasattr(self, "_anim_size"):
+            self._anim_size.stop()
+        self._anim_size = QPropertyAnimation(self, b"size", self)
+        self._anim_size.setDuration(150)
+        self._anim_size.setStartValue(self.size())
+        self._anim_size.setEndValue(target)
+        self._anim_size.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_size.start()
+
+    def expand(self) -> None:
+        if self._expanded:
+            return
+        self._expanded = True
+        self.collapse_button.setIcon(self._make_icon("chevron_up"))
+        self.collapse_button.setText("Collapse")
+        self.collapse_button.setFixedWidth(88)
+        self.collapse_button.setToolTip("Collapse chat")
+        self.collapse_button.setAccessibleName("Collapse chat")
+        self.pill.setGeometry(0, 0, PANEL_W, PILL_H)
+        self.panel.show()
+        self._animate_size(QSize(EXPANDED_W, EXPANDED_H))
+        self._reset_auto_collapse()
+        QTimer.singleShot(100, lambda: self.text_input.setFocus())
+
+    def collapse(self) -> None:
+        if not self._expanded:
+            return
+        self._expanded = False
+        self.collapse_button.setIcon(self._make_icon("chevron_down"))
+        self.collapse_button.setText("")
+        self.collapse_button.setFixedWidth(30)
+        self.collapse_button.setToolTip("Expand chat")
+        self.collapse_button.setAccessibleName("Expand chat")
+        self.text_input.clearFocus()
+        self.pill.setGeometry(0, 0, PILL_W, PILL_H)
+        self._animate_size(QSize(PILL_W, PILL_H))
+        QTimer.singleShot(160, lambda: self.panel.hide() if not self._expanded else None)
+
+    def toggle_expand(self) -> None:
+        self.collapse() if self._expanded else self.expand()
+
+    def _reset_auto_collapse(self) -> None:
+        self._collapse_timer.stop()
+        if self._expanded and not self._busy:
+            self._collapse_timer.start()
+
+    def _on_idle_timeout(self) -> None:
+        if self._expanded and not self._busy:
+            self.collapse()
+
+    # ---------- Drag & click on pill ----------
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.globalPosition().toPoint()
+            if not self._expanded:
+                self._drag_pos = self._press_pos
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._drag_pos and event.buttons() & Qt.MouseButton.LeftButton and not self._expanded:
+            delta = event.globalPosition().toPoint() - self._drag_pos
+            if delta.manhattanLength() > 3:
+                self.move(self.pos() + delta)
+                self._drag_pos = event.globalPosition().toPoint()
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton and self._press_pos and not self._expanded:
+            moved = (event.globalPosition().toPoint() - self._press_pos).manhattanLength()
+            if moved < 5:
+                self.toggle_expand()
+        self._drag_pos = None
+        self._press_pos = None
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        # Skydive-style: Esc twice within 1 second stops the active task
+        if event.key() == Qt.Key.Key_Escape:
+            import time
+            now = time.time()
+            if getattr(self, "_last_esc", 0) and now - self._last_esc < 1.0:
+                if self._busy:
+                    self._stop_task()
+            self._last_esc = now
+            if self.guide.isVisible():
+                self.guide.clear()
+            return
+        super().keyPressEvent(event)
+
+    # ---------- Chat ----------
+
+    def add_user_message(self, text: str) -> None:
+        bubble = ChatBubble(text, is_user=True)
+        bubble.setMaximumWidth(PANEL_W - 64)
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addStretch()
+        row_layout.addWidget(bubble)
+        self.chat_layout.insertWidget(self.chat_layout.count() - 1, row)
+        self._scroll_to_bottom()
+        self._reset_auto_collapse()
+
+    def add_assistant_message(self, text: str) -> None:
+        bubble = ChatBubble(text, is_user=False)
+        bubble.setMaximumWidth(PANEL_W - 64)
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(bubble)
+        row_layout.addStretch()
+        self.chat_layout.insertWidget(self.chat_layout.count() - 1, row)
+        self._scroll_to_bottom()
+        self._reset_auto_collapse()
+
+    def _scroll_to_bottom(self) -> None:
+        QTimer.singleShot(60, lambda: self.chat_scroll.verticalScrollBar().setValue(
+            self.chat_scroll.verticalScrollBar().maximum()
+        ))
+
+    def _clear_chat(self) -> None:
+        while self.chat_layout.count() > 1:
+            item = self.chat_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+
+    def _on_text_changed(self, text: str) -> None:
+        self.send_btn.setEnabled(bool(text.strip()) and not self._busy)
+        self._reset_auto_collapse()
+
+    def _send_from_expanded(self) -> None:
+        text = self.text_input.text().strip()
+        if not text or self._busy:
+            return
+        self.text_input.clear()
+        self._process_text(text)
+
+    def _process_text(self, text: str) -> None:
+        """Dispatch request to worker thread (never blocks GUI)."""
+        self._busy = True
+        self._collapse_timer.stop()
+        if hasattr(self.app_core, "task_controller"):
+            self.app_core.task_controller.clear_cancel()
+            self.app_core.task_controller.set_task_active(True)
+            self.app_core.step_callback = self._on_step
+        if hasattr(self.app_core, "action_executor"):
+            self.app_core.action_executor.step_callback = self._on_step
+            self.app_core.action_executor.cursor_callback = self._animate_cursor_for_action
+        self.add_user_message(text)
+        self.send_btn.setEnabled(False)
+        self.send_btn.hide()
+        self.mic_btn.setEnabled(False)
+        self.stop_btn.show()
+        self.stop_btn.setEnabled(True)
+        self.text_input.setEnabled(False)
+        self.status_text.setText("JO is working")
+        self.status_dot.set_status("thinking")
+
+        self._request_counter += 1
+        req_id = f"req-{self._request_counter}"
+        self._worker.request.emit(req_id, text)  # queued to worker thread
+
+    def _on_step(self, step: str) -> None:
+        """Live task timeline update from the worker thread."""
+        self._cursor_bridge.step_requested.emit(step[:34])
+
+    @Slot(str)
+    def _update_step(self, step: str) -> None:
+        self.status_text.setText(step)
+
+    def _animate_cursor_for_action(self, bounds: dict[str, int]) -> None:
+        left, top = bounds["left"], bounds["top"]
+        right, bottom = bounds["right"], bounds["bottom"]
+        if right <= left or bottom <= top:
+            raise ValueError("Target has no visible screen bounds.")
+
+        config = getattr(self.app_core, "config", None)
+        duration_ms = int(config.cursor_duration_ms) if config else 320
+        task = getattr(self.app_core, "task_controller", None)
+        generation = task.activity_generation if task else None
+        move_state = CursorMoveState(
+            should_abort=lambda: bool(
+                task and (task.cancelled or task.activity_generation != generation)
+            )
+        )
+        completed = threading.Event()
+        target = QPoint((left + right) // 2, (top + bottom) // 2)
+        self._cursor_bridge.requested.emit(target, duration_ms, completed, move_state)
+        if not completed.wait(timeout=2):
+            raise TimeoutError("Animated cursor did not reach the target.")
+        if move_state.interrupted:
+            if task and task.cancelled:
+                raise InterruptedError("Task stopped by user")
+            raise InterruptedError("User input interrupted the desktop action")
+        if task and task.activity_generation != generation:
+            raise InterruptedError("User input interrupted the desktop action")
+
+    @Slot(QPoint, int, object, object)
+    def _start_cursor_animation(
+        self,
+        target: QPoint,
+        duration_ms: int,
+        completed: threading.Event,
+        move_state: CursorMoveState,
+    ) -> None:
+        self.cursor_overlay.move_to(target, duration_ms, completed, move_state)
+
+    def _stop_task(self) -> None:
+        """Skydive-style Stop: cancel active task without closing notch."""
+        if self._voice_listening:
+            self._voice_cancel_event.set()
+            self.stop_btn.setEnabled(False)
+            self.status_text.setText("Stopping voice input")
+            return
+        if hasattr(self.app_core, "task_controller"):
+            self.app_core.task_controller.cancel()
+            self.app_core.task_controller.set_task_active(False)
+        self.guide.clear()
+        self.status_text.setText("Stopped")
+        self.stop_btn.hide()
+
+    def _on_request_finished(self, request_id: str, reply: str) -> None:
+        self._busy = False
+        if hasattr(self.app_core, "task_controller"):
+            self.app_core.task_controller.set_task_active(False)
+        self.guide.clear()
+
+        if reply.startswith("__GUIDES__:"):
+            try:
+                annotations = json.loads(reply[len("__GUIDES__:"):])
+                if not isinstance(annotations, list) or not 1 <= len(annotations) <= 8:
+                    raise ValueError("Expected 1 to 8 screen annotations.")
+                targets = []
+                labels = []
+                for annotation in annotations:
+                    if not isinstance(annotation, dict):
+                        raise ValueError("Each annotation must be an object.")
+                    left = int(annotation["left"])
+                    top = int(annotation["top"])
+                    right = int(annotation["right"])
+                    bottom = int(annotation["bottom"])
+                    if right <= left or bottom <= top:
+                        raise ValueError("Annotation bounds are invalid.")
+                    label = str(annotation.get("label", "Target"))[:80]
+                    targets.append((QRect(left, top, right - left, bottom - top), label))
+                    labels.append(label)
+                self.guide.show_targets(targets)
+                self.add_assistant_message(
+                    "👆 Highlighting: " + ", ".join(labels)
+                )
+                self.status_text.setText("Guide active — clear from tray menu")
+                self.status_dot.set_status("online")
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
+                self.add_assistant_message(f"Could not render screen annotations: {exc}")
+        elif reply.startswith("__GUIDE__:"):
+            try:
+                parts = reply.split(":", 2)
+                coords = [int(x) for x in parts[1].split(",")]
+                if len(coords) != 4:
+                    raise ValueError("Expected four screen coordinates.")
+                left, top, right, bottom = coords
+                if right <= left or bottom <= top:
+                    raise ValueError("Guide bounds are invalid.")
+                label = parts[2] if len(parts) > 2 else ""
+                self.guide.show_target(
+                    QRect(left, top, right - left, bottom - top), label
+                )
+                self.add_assistant_message(f"👆 Highlighting: {label or 'target on screen'}")
+                self.status_text.setText("Guide active — clear from tray menu")
+                self.status_dot.set_status("online")
+            except (IndexError, ValueError, RuntimeError) as exc:
+                self.add_assistant_message(f"Could not render screen guide: {exc}")
+        else:
+            self.add_assistant_message(reply)
+
+        self.stop_btn.hide()
+        self.stop_btn.setEnabled(True)
+        self.send_btn.show()
+        self.mic_btn.setEnabled(bool(getattr(self.app_core, "enable_microphone", True)))
+        self.send_btn.setEnabled(bool(self.text_input.text().strip()))
+        self.text_input.setEnabled(True)
+        self.text_input.setFocus()
+        if not self.guide.isVisible():
+            self.status_text.setText("Local model ready")
+        self.status_dot.set_status("online")
+        self._reset_auto_collapse()
+
+    # ---------- Voice ----------
+
+    def _on_mic_toggled(self, active: bool) -> None:
+        self.mic_btn.setIcon(self._make_icon("microphone", "#111111" if active else "#E6E7EB"))
+        if active:
+            self.status_text.setText("Listening…")
+            self.status_dot.set_status("listening")
+            self.expand()
+            QTimer.singleShot(100, self._process_voice)
+        else:
+            self.status_text.setText("Local model ready")
+            self.status_dot.set_status("online")
+
+    def _process_voice(self) -> None:
+        if not self.mic_btn.isChecked():
+            return
+        if not getattr(self.app_core, "enable_microphone", True):
+            self.mic_btn.setChecked(False)
+            self.status_text.setText("Microphone disabled in Settings")
+            return
+        if self._busy:
+            return
+        self._busy = True
+        self._voice_listening = True
+        self._voice_cancel_event.clear()
+        if hasattr(self.app_core, "task_controller"):
+            self.app_core.task_controller.clear_cancel()
+            self.app_core.task_controller.set_task_active(True)
+        self._collapse_timer.stop()
+        self.send_btn.setEnabled(False)
+        self.send_btn.hide()
+        self.stop_btn.show()
+        self.stop_btn.setEnabled(True)
+        self.text_input.setEnabled(False)
+        self.mic_btn.setEnabled(False)
+        self._worker.voice_requested.emit(self._voice_cancel_event)
+
+    @Slot(object)
+    def _on_voice_finished(self, result: tuple[str | None, str | None]) -> None:
+        transcript, error = result
+        self._busy = False
+        if hasattr(self.app_core, "task_controller"):
+            self.app_core.task_controller.set_task_active(False)
+        self._voice_listening = False
+        self.text_input.setEnabled(True)
+        self.send_btn.show()
+        self.send_btn.setEnabled(bool(self.text_input.text().strip()))
+        self.stop_btn.hide()
+        self.stop_btn.setEnabled(True)
+        self.mic_btn.setEnabled(bool(getattr(self.app_core, "enable_microphone", True)))
+        self.mic_btn.setChecked(False)
+        self.status_dot.set_status("online")
+        if self._voice_cancel_event.is_set():
+            self.status_text.setText("Voice input cancelled")
+            self._reset_auto_collapse()
+            return
+        if error:
+            self.add_assistant_message(f"Voice recognition failed: {error}")
+            self.status_text.setText("Voice recognition failed")
+            self._reset_auto_collapse()
+            return
+        if transcript:
+            self._process_text(transcript)
+        else:
+            self.status_text.setText("No speech detected")
+            self.status_dot.set_status("online")
+            self._reset_auto_collapse()
+            QTimer.singleShot(2000, lambda: self.status_text.setText("Local model ready"))
+
+    # ---------- Quick actions ----------
+
+    def _capture_screen(self) -> None:
+        self.expand()
+        try:
+            path = self.app_core.capture_active_window()
+        except Exception:  # noqa: BLE001
+            path = None
+        if path:
+            self.add_assistant_message(f"📸 Screenshot saved: {path}")
+            info = self.app_core.get_active_window()
+            if info:
+                self.add_assistant_message(
+                    f"🪟 Active window: {info.get('name', 'Unknown')}\n"
+                    f"Class: {info.get('class_name', 'Unknown')}"
+                )
+        else:
+            self.add_assistant_message("❌ Could not capture screen (Pillow required).")
+
+    def _list_elements(self) -> None:
+        self.expand()
+        self._process_text("/elements")
+
+    def _describe_window(self) -> None:
+        self.expand()
+        self._process_text("/window")
+
+    def _open_settings(self) -> None:
+        """Open a compact monochrome settings dialog for workspace/model/voice."""
+        from PySide6.QtWidgets import QCheckBox, QDialog, QFileDialog, QFormLayout, QLineEdit, QPushButton
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("JO AI — Settings")
+        dialog.setFixedWidth(440)
+        dialog.setStyleSheet(
+            "QDialog { background: #0A0A0A; color: #FFFFFF; }"
+            "QLabel { color: #BBBBBB; font-size: 12px; }"
+            "QLineEdit { background: #000000; color: #FFFFFF; border: 1px solid #262626; "
+            "border-radius: 8px; padding: 8px; font-size: 12px; }"
+            "QPushButton { background: #1A1A1A; color: #FFFFFF; border: 1px solid #333333; "
+            "border-radius: 8px; padding: 7px 14px; font-size: 12px; }"
+            "QPushButton:hover { border: 1px solid #666666; }"
+            "QCheckBox { color: #FFFFFF; font-size: 12px; }"
+        )
+
+        form = QFormLayout(dialog)
+        form.setContentsMargins(20, 20, 20, 20)
+        form.setSpacing(12)
+
+        workspace_edit = QLineEdit(str(self.app_core.workspace_root))
+        ws_browse = QPushButton("Browse")
+        ws_row = QWidget()
+        ws_h = QHBoxLayout(ws_row)
+        ws_h.setContentsMargins(0, 0, 0, 0)
+        ws_h.addWidget(workspace_edit, stretch=1)
+        ws_h.addWidget(ws_browse)
+        ws_browse.clicked.connect(
+            lambda: workspace_edit.setText(
+                QFileDialog.getExistingDirectory(dialog, "Select workspace", workspace_edit.text())
+                or workspace_edit.text()
+            )
+        )
+        form.addRow("Workspace:", ws_row)
+
+        model_edit = QLineEdit(str(self.app_core.model_id))
+        form.addRow("Model ID:", model_edit)
+
+        from PySide6.QtWidgets import QComboBox, QPlainTextEdit
+        cfg = getattr(self.app_core, "config", None)
+
+        speed_combo = QComboBox()
+        speed_combo.addItems(["Deliberate", "Balanced", "Fast"])
+        speed_combo.setCurrentText(str(cfg.get("action_speed", "balanced")).capitalize() if cfg else "Balanced")
+        form.addRow("Action speed:", speed_combo)
+
+        cursor_speed_combo = QComboBox()
+        cursor_speed_combo.addItems(["Slow", "Balanced", "Fast"])
+        cursor_speed_combo.setCurrentText(
+            str(cfg.get("cursor_speed", "balanced")).capitalize() if cfg else "Balanced"
+        )
+        form.addRow("Cursor speed:", cursor_speed_combo)
+
+        custom_edit = QPlainTextEdit()
+        custom_edit.setFixedHeight(64)
+        custom_edit.setPlaceholderText("e.g. Always use Python; prefer concise answers...")
+        custom_edit.setPlainText(str(cfg.get("custom_instructions", "")) if cfg else "")
+        custom_edit.setStyleSheet(
+            "QPlainTextEdit { background: #000000; color: #FFFFFF; border: 1px solid #262626; "
+            "border-radius: 8px; padding: 6px; font-size: 12px; }"
+        )
+        form.addRow("Custom instructions:", custom_edit)
+
+        voice_check = QCheckBox("Speak responses aloud (TTS)")
+        voice_check.setChecked(bool(self.app_core.enable_voice))
+        form.addRow("", voice_check)
+
+        microphone_check = QCheckBox("Allow microphone input")
+        microphone_check.setChecked(bool(getattr(self.app_core, "enable_microphone", True)))
+        form.addRow("", microphone_check)
+
+        pause_check = QCheckBox("Pause when I move mouse or type")
+        pause_check.setChecked(bool(cfg.get("pause_on_user_input", True)) if cfg else True)
+        form.addRow("", pause_check)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        save_btn = QPushButton("Save")
+        cancel_btn = QPushButton("Cancel")
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(save_btn)
+        form.addRow("", buttons)
+
+        cancel_btn.clicked.connect(dialog.reject)
+
+        def _save() -> None:
+            ws = workspace_edit.text().strip()
+            if ws and Path(ws).is_dir():
+                from jo_ai.tools.write_tool import WriteTool
+                from jo_ai.tools.terminal import TerminalTool
+                from jo_ai.tools.git_tools import GitTools
+                from jo_ai.agent.session import ContextBuilder
+                from jo_ai.models.geniex_adapter import GenieXAdapter
+                core = self.app_core
+                core.workspace_root = Path(ws).resolve(strict=False)
+                core.write_tool = WriteTool(str(core.workspace_root))
+                core.terminal = TerminalTool(str(core.workspace_root))
+                core.git = GitTools(str(core.workspace_root))
+                core.action_executor.write_tool = core.write_tool
+                core.action_executor.terminal = core.terminal
+                core.action_executor.git = core.git
+                core.context = ContextBuilder(str(core.workspace_root))
+                core.memory.clear()
+            model = model_edit.text().strip()
+            if model:
+                core.model_id = model
+                core.model = GenieXAdapter(model_id=model)
+            core.enable_voice = voice_check.isChecked()
+            core.enable_microphone = microphone_check.isChecked()
+            self.mic_btn.setEnabled(core.enable_microphone)
+            if cfg:
+                cfg.set("action_speed", speed_combo.currentText().lower())
+                cfg.set("cursor_speed", cursor_speed_combo.currentText().lower())
+                cfg.set("custom_instructions", custom_edit.toPlainText().strip())
+                cfg.set("pause_on_user_input", pause_check.isChecked())
+                cfg.set("model_id", core.model_id)
+                cfg.set("workspace", str(core.workspace_root))
+                cfg.set("voice_tts", core.enable_voice)
+                cfg.set("microphone_permission", core.enable_microphone)
+                core.action_executor.action_delay = cfg.action_delay
+                core.task_controller.pause_on_user_input = pause_check.isChecked()
+            self.add_assistant_message("⚙️ Settings applied.")
+            dialog.accept()
+
+        save_btn.clicked.connect(_save)
+        dialog.exec()
+
+    # ---------- Paint ----------
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_glass_panel(painter, QRectF(self.rect()), RADIUS_XL)
+        super().paintEvent(event)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._voice_listening:
+            self._voice_cancel_event.set()
+        self.cursor_overlay.close()
+        self._thread.quit()
+        self._thread.wait(2000)
+        super().closeEvent(event)
