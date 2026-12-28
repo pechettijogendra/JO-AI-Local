@@ -52,6 +52,11 @@ class TaskController:
                 self._activity_generation += 1
                 self._paused_until = time.monotonic() + self.pause_seconds
 
+    def clear_pause(self) -> None:
+        """Resume immediately (for example right after the user approves a plan)."""
+        with self._lock:
+            self._paused_until = 0.0
+
     def wait_if_paused(self) -> None:
         """Block while paused; raise InterruptedError if cancelled."""
         while True:

@@ -26,9 +26,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, Qt, Signal, Slot
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from jo_ai import __version__ as JO_AI_VERSION
 from jo_ai.agent.config import Config
 from jo_ai.agent.input_monitor import UserActivityMonitor
 from jo_ai.agent.task_control import TaskController
@@ -46,13 +47,19 @@ class _ApprovalBridge(QObject):
 
     @Slot(str, object, object)
     def _show_dialog(self, preview: str, result: dict, done: threading.Event) -> None:
-        reply = QMessageBox.question(
-            None,
-            "JO AI — Approve Action Plan",
-            f"Review the complete plan before it runs:\n\n{preview}\n\nAllow these steps?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
+        # Built manually so it can be forced above the always-on-top notch.
+        box = QMessageBox()
+        box.setWindowTitle("JO AI — Approve Action Plan")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("Review the complete plan before it runs:")
+        box.setInformativeText(preview + "\n\nAllow these steps?")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        box.setWindowModality(Qt.WindowModality.ApplicationModal)
+        box.raise_()
+        box.activateWindow()
+        reply = box.exec()
         result["ok"] = reply == QMessageBox.StandardButton.Yes
         done.set()
 
@@ -103,7 +110,7 @@ def main() -> None:
         activity_monitor.start()
         emergency = core.start_emergency_stop_listener()
 
-        print("JO AI notch is running.")
+        print(f"JO AI {JO_AI_VERSION} notch is running.")
         print("Press Ctrl+J to show/hide the notch.")
         if emergency.get("running"):
             print(f"Emergency STOP hotkey: {emergency.get('combo')} (cancels the active task instantly).")

@@ -232,6 +232,60 @@ class DesktopInput:
                 time.sleep(max(0.01, min(0.5, float(interval))))
         return self.position()
 
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        button: str = "left",
+        duration: float = 0.4,
+        should_stop: StopCheck = None,
+    ) -> tuple[int, int]:
+        """Press *button* at (x1, y1), move to (x2, y2), then release.
+
+        The button is always released in ``finally`` so an interrupted drag or
+        emergency STOP never leaves the mouse button stuck down.
+        """
+        button_name = str(button or "left").lower()
+        if button_name not in _BUTTON_NAMES:
+            raise InputError(f"Unknown mouse button '{button}'. Use left, right or middle.")
+        try:
+            start_x, start_y = int(x1), int(y1)
+            target_x, target_y = int(x2), int(y2)
+        except (TypeError, ValueError) as exc:
+            raise InputError("Drag coordinates must be integers.") from exc
+        mouse, _ = self._ensure()
+        button_obj = getattr(getattr(mouse, "Button", None), button_name, None)
+        if button_obj is None:
+            raise InputError("Mouse backend does not expose drag buttons.")
+        self.move_to(start_x, start_y, duration=0.05, should_stop=should_stop)
+        duration = max(0.0, min(3.0, float(duration or 0.0)))
+        self._check(should_stop)
+        mouse.press(button_obj)
+        try:
+            from_x, from_y = self.position()
+            distance = abs(target_x - from_x) + abs(target_y - from_y)
+            if duration > 0 and distance > 1:
+                steps = max(2, min(40, distance // 12 + 1))
+                for step in range(1, steps):
+                    self._check(should_stop)
+                    ratio = step / steps
+                    mouse.position = (
+                        int(round(from_x + (target_x - from_x) * ratio)),
+                        int(round(from_y + (target_y - from_y) * ratio)),
+                    )
+                    time.sleep(duration / steps)
+            self._check(should_stop)
+            mouse.position = (target_x, target_y)
+        finally:
+            try:
+                mouse.release(button_obj)
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not release mouse button after drag")
+        return self.position()
+
     def scroll(
         self,
         amount: int,

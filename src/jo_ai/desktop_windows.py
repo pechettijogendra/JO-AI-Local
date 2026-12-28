@@ -337,8 +337,16 @@ def open_app(app: str, args: Any = None, *, wait: float = 8.0, should_stop: Stop
             ignore_uri=is_uri,
             exclude_hwnds=before,
         )
+    activated = False
+    if window and window.get("hwnd") is not None:
+        try:
+            activated = activate_window(int(window["hwnd"]))
+        except Exception:  # noqa: BLE001
+            activated = False
     if window:
         detail = f"window '{window['title']}' detected"
+        if activated:
+            detail += " and brought to the foreground"
     else:
         existing = None
         try:
@@ -360,6 +368,7 @@ def open_app(app: str, args: Any = None, *, wait: float = 8.0, should_stop: Stop
         "command": command,
         "window": window,
         "verified": bool(window),
+        "activated": activated,
         "detail": detail,
     }
 

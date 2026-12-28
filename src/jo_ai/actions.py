@@ -45,8 +45,8 @@ class ActionError(Exception):
 _ALWAYS_APPROVE = {
     "write_file", "apply_patch", "run_command", "git_commit", "git_push",
     "click_element", "type_text", "scroll_element",
-    # Phase 6 — pointer/keyboard/window application control
-    "move_mouse", "click", "keyboard_type", "press_key", "hotkey", "scroll",
+    # Phase 6 - pointer/keyboard/window application control
+    "move_mouse", "click", "drag", "keyboard_type", "press_key", "hotkey", "scroll",
     "open_app", "focus_window", "close_window",
     # Phase 6 — file/folder operations
     "make_folder", "copy_path", "move_path", "delete_path",
@@ -56,10 +56,12 @@ _ALWAYS_APPROVE = {
 _AUTOMATION_TOOLS = {
     "click_element", "type_text", "scroll_element", "highlight_element",
     "highlight_elements", "capture_active_window", "get_active_window",
-    "list_ui_elements", "move_mouse", "click", "keyboard_type", "press_key",
+    "list_ui_elements", "move_mouse", "click", "drag", "keyboard_type", "press_key",
     "hotkey", "scroll", "open_app", "focus_window", "close_window",
     "list_windows", "make_folder", "copy_path", "move_path", "delete_path",
     "list_folder",
+    # On-screen overlays (click-through; never modify other apps)
+    "screen_annotation", "clear_annotations",
 }
 
 
@@ -106,6 +108,7 @@ class ActionExecutor:
         allowed_folders_getter: Callable[[], list[str]] | None = None,
         automation_enabled_getter: Callable[[], bool] | None = None,
         allowed_folders: list[str] | None = None,
+        input_event_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.write_tool = write_tool
         self.terminal = terminal
@@ -121,6 +124,17 @@ class ActionExecutor:
         self.allowed_folders_getter = allowed_folders_getter
         self.automation_enabled_getter = automation_enabled_getter
         self.allowed_folders = list(allowed_folders or [])
+        # Optional observer for virtual-keyboard typing HUD (thread-safe callers).
+        self.input_event_callback = input_event_callback
+
+    def _notify_input(self, action: str, **fields: Any) -> None:
+        callback = getattr(self, "input_event_callback", None)
+        if not callable(callback):
+            return
+        try:
+            callback({"action": action, **fields})
+        except Exception:  # noqa: BLE001
+            logger.debug("Input event callback failed", exc_info=True)
 
     # ---------- Input / config helpers ----------
 
@@ -209,6 +223,10 @@ class ActionExecutor:
                 for action in plan:
                     self._audit(action, message, 0.0, approved=False, status="denied")
                 return [message]
+            # Clicking "Yes" in the approval dialog is itself physical input;
+            # do not let that pause the very plan the user just approved.
+            if self.task_controller is not None:
+                self.task_controller.clear_pause()
 
         results = []
         for action in plan:
@@ -285,9 +303,13 @@ class ActionExecutor:
         self, action: dict[str, Any], approval_granted: bool = False
     ) -> str:
         """Execute one action after task cancellation and approval checks."""
+        # Only respect cancellation here.  The "pause on user input" state is
+        # for physical activity *during* execution (checked between steps and
+        # keystrokes); the typing/click that submitted the request must not
+        # delay the plan the user just asked for.
         if self.task_controller:
             try:
-                self.task_controller.wait_if_paused()
+                self.task_controller.check()
             except InterruptedError as exc:
                 return f"⏹️ {exc}"
 
@@ -309,6 +331,8 @@ class ActionExecutor:
             preview = self._preview(action)
             if not self.approval_callback(preview):
                 return f"❌ User denied: {tool}"
+            if self.task_controller is not None:
+                self.task_controller.clear_pause()
 
         try:
             if tool == "write_file":
@@ -348,6 +372,12 @@ class ActionExecutor:
                 return self._move_mouse(args)
             elif tool == "click":
                 return self._click(args)
+            elif tool == "drag":
+                return self._drag(args)
+            elif tool == "screen_annotation":
+                return self._screen_annotation(args)
+            elif tool == "clear_annotations":
+                return self._clear_annotations()
             elif tool == "keyboard_type":
                 return self._keyboard_type(args)
             elif tool == "press_key":
@@ -420,6 +450,17 @@ class ActionExecutor:
                 else "the current pointer position"
             )
             return f"{prefix}{button} click at {where}"
+        if tool == "drag":
+            return (
+                f"Drag from ({args.get('x1')}, {args.get('y1')}) to "
+                f"({args.get('x2')}, {args.get('y2')}) with the {args.get('button', 'left')} button"
+            )
+        if tool == "screen_annotation":
+            items = args.get("annotations")
+            count = len(items) if isinstance(items, list) else 0
+            return f"Draw {count} annotation(s) on screen (click-through overlay; no app is modified)"
+        if tool == "clear_annotations":
+            return "Clear on-screen annotations"
         if tool == "keyboard_type":
             return f"Type {str(args.get('text', ''))[:200]!r} into the focused control"
         if tool == "press_key":
@@ -777,6 +818,7 @@ class ActionExecutor:
             should_stop=self._wait_if_paused,
         )
         self._pause_after_action()
+        self._notify_input("click", x=actual_x, y=actual_y, button=button, clicks=clicks)
         where = f"({actual_x}, {actual_y})" if (x is not None or y is not None) else "the pointer position"
         return (
             f"✅ Clicked {button} at {where} "
@@ -788,6 +830,7 @@ class ActionExecutor:
         if text is None or str(text) == "":
             raise ActionError("keyboard_type requires non-empty 'text'")
         before = self._focused_value()
+        self._notify_input("type", text=str(text))
         typed = self.desktop_input.type_text(
             str(text), should_stop=self._wait_if_paused
         )
@@ -804,6 +847,7 @@ class ActionExecutor:
         key = str(args.get("key", "") or "").strip()
         if not key:
             raise ActionError("press_key requires 'key'")
+        self._notify_input("press", key=key)
         self.desktop_input.press_key(key, should_stop=self._wait_if_paused)
         self._pause_after_action()
         return f"✅ Pressed key '{key}' (key event sent; UI effect not verified)"
@@ -812,6 +856,7 @@ class ActionExecutor:
         keys = args.get("keys", args.get("combo", args.get("hotkey")))
         if not keys:
             raise ActionError("hotkey requires 'keys' (for example 'ctrl+s')")
+        self._notify_input("hotkey", keys=str(keys))
         combo = self.desktop_input.hotkey(keys, should_stop=self._wait_if_paused)
         self._pause_after_action()
         return f"✅ Sent hotkey {combo} (key events sent; UI effect not verified)"
@@ -839,6 +884,49 @@ class ActionExecutor:
             f"(wheel event sent; scroll effect not verified)"
         )
 
+    def _drag(self, args: dict[str, Any]) -> str:
+        for name in ("x1", "y1", "x2", "y2"):
+            if args.get(name) is None:
+                raise ActionError("drag requires 'x1', 'y1', 'x2' and 'y2'")
+        x1, y1 = int(args["x1"]), int(args["y1"])
+        x2, y2 = int(args["x2"]), int(args["y2"])
+        if x1 == x2 and y1 == y2:
+            raise ActionError("drag start and end points must be different")
+        if abs(x1 - x2) > 10_000 or abs(y1 - y2) > 10_000:
+            raise ActionError("drag distance is too large")
+        button = str(args.get("button", "left") or "left")
+        duration = float(args.get("duration", 0.4) or 0.0)
+        actual_x, actual_y = self.desktop_input.drag(
+            x1,
+            y1,
+            x2,
+            y2,
+            button=button,
+            duration=duration,
+            should_stop=self._wait_if_paused,
+        )
+        self._pause_after_action()
+        self._notify_input("drag", x=actual_x, y=actual_y, button=button)
+        if abs(actual_x - x2) <= 3 and abs(actual_y - y2) <= 3:
+            return (
+                f"✅ Dragged {button} from ({x1}, {y1}) to ({actual_x}, {actual_y}) "
+                f"(pointer endpoint verified; UI effect not verified)"
+            )
+        return (
+            f"⚠️ Drag ended at ({actual_x}, {actual_y}) instead of ({x2}, {y2}); "
+            f"could not verify the endpoint."
+        )
+
+    def _screen_annotation(self, args: dict[str, Any]) -> str:
+        """Validate drawing annotations and return them for the Qt overlay."""
+        from jo_ai.annotations import normalize_annotations
+
+        items = normalize_annotations(args.get("annotations"))
+        return "__ANNOTATIONS__:" + json.dumps(items, ensure_ascii=True)
+
+    def _clear_annotations(self) -> str:
+        return "__ANNOTATIONS__:[]"
+
     # ---------- Phase 6: windows & applications ----------
 
     def _open_app(self, args: dict[str, Any]) -> str:
@@ -862,9 +950,10 @@ class ActionExecutor:
         pid = result.get("pid") or "?"
         window = result.get("window")
         if window:
+            focus_note = ", brought to the foreground" if result.get("activated") else ""
             return (
                 f"✅ Opened '{app}' (pid {pid}); window detected: "
-                f"'{str(window.get('title', ''))[:70]}' (verified)"
+                f"'{str(window.get('title', ''))[:70]}' (verified{focus_note})"
             )
         return (
             f"✅ Launched '{app}' (pid {pid}); no matching window appeared within "

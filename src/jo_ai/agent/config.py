@@ -45,6 +45,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "capture_monitor": 1,              # MSS monitor index (1 = primary)
     "capture_max_width": 1280,         # screenshots are downscaled to this width cap
     "capture_max_height": 960,         # ...and this height cap before sending to the VLM
+    "vision_max_tokens": 640,          # longer answers for VLM screen analysis (128..2048)
+    "vision_temperature": 0.2,         # factual, less hallucination on screenshots (0.0..1.0)
     # --- Automation ---
     "automation_enabled": True,
     "allowed_folders": [],             # extra folders allowed for file tools
@@ -146,6 +148,14 @@ class Config:
     @property
     def capture_max_height(self) -> int:
         return _clamp_int(self.data.get("capture_max_height"), 960, 240, 2160)
+
+    @property
+    def vision_max_tokens(self) -> int:
+        return _clamp_int(self.data.get("vision_max_tokens"), 640, 128, 2048)
+
+    @property
+    def vision_temperature(self) -> float:
+        return _clamp_number(self.data.get("vision_temperature"), 0.2, 0.0, 1.0)
 
     @property
     def capture_mode(self) -> str:

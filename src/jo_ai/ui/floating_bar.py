@@ -65,8 +65,9 @@ from jo_ai.ui.theme import (
 from jo_ai.ui.widgets import ChatBubble, StatusDot
 from jo_ai.ui.guide_overlay import GuideOverlay
 from jo_ai.ui.cursor_overlay import CursorMoveState, CursorOverlay
+from jo_ai.ui.virtual_keyboard import VirtualKeyboardOverlay
 
-PILL_W, PILL_H = 360, 54
+PILL_W, PILL_H = 440, 54
 PANEL_W, PANEL_H = 480, 460
 EXPANDED_W, EXPANDED_H = PANEL_W, PILL_H + PANEL_H
 
@@ -146,6 +147,7 @@ class _Worker(QObject):
 class _CursorBridge(QObject):
     requested = Signal(QPoint, int, object, object)
     step_requested = Signal(str)
+    input_event = Signal(object)
 
 
 class FloatingBar(QFrame):
@@ -186,9 +188,12 @@ class FloatingBar(QFrame):
         # Skydive-style on-screen guidance overlay
         self.guide = GuideOverlay()
         self.cursor_overlay = CursorOverlay()
+        self.keyboard_overlay = VirtualKeyboardOverlay()
+        self._live_was_running = False
         self._cursor_bridge = _CursorBridge(self)
         self._cursor_bridge.requested.connect(self._start_cursor_animation)
         self._cursor_bridge.step_requested.connect(self._update_step)
+        self._cursor_bridge.input_event.connect(self._on_input_event)
 
         # System tray icon (Show/Hide/Quit)
         self._tray = None
@@ -205,6 +210,12 @@ class FloatingBar(QFrame):
 
         self._init_ui()
         self.setMask(self._rounded_mask(self.size()))
+        self.keyboard_overlay.text_key.connect(self._on_virtual_key_text)
+        self.keyboard_overlay.special_key.connect(self._on_virtual_key_special)
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(1000)
+        self._live_timer.timeout.connect(self._poll_screen_monitor)
+        self._refresh_live_indicator()
 
     # ---------- Geometry & mask ----------
 
@@ -253,7 +264,7 @@ class FloatingBar(QFrame):
             menu = QMenu()
             show_action = menu.addAction("Show / Hide JO AI (Ctrl+J)")
             show_action.triggered.connect(self.toggle_notch)
-            clear_action = menu.addAction("Clear guide highlight")
+            clear_action = menu.addAction("Clear guide / annotations")
             clear_action.triggered.connect(self.guide.clear)
             quit_action = menu.addAction("Quit JO AI")
             quit_action.triggered.connect(QApplication.quit)
@@ -342,6 +353,20 @@ class FloatingBar(QFrame):
             path.closeSubpath()
             painter.drawPath(path)
             painter.drawLine(9, 11, 18, 2)
+        elif name == "eye":
+            path = QPainterPath()
+            path.moveTo(2.5, 10)
+            path.quadTo(10, 2, 17.5, 10)
+            path.quadTo(10, 18, 2.5, 10)
+            painter.drawPath(path)
+            painter.drawEllipse(QRectF(7.2, 7.2, 5.6, 5.6))
+            painter.drawEllipse(QRectF(9.2, 9.2, 1.6, 1.6))
+        elif name == "keyboard":
+            painter.drawRoundedRect(QRectF(1.5, 4.5, 17, 11), 2, 2)
+            for row_y in (7.2, 9.8):
+                for col_x in (4.5, 7.5, 10.5, 13.5):
+                    painter.drawPoint(QRectF(col_x, row_y, 0.6, 0.6).center())
+            painter.drawLine(6, 13, 14, 13)
         elif name == "settings":
             painter.drawEllipse(QRectF(7.5, 7.5, 5, 5))
             for angle in range(0, 360, 45):
@@ -421,6 +446,24 @@ class FloatingBar(QFrame):
         self.screen_btn.setAccessibleName("Capture active window")
         self.screen_btn.clicked.connect(self._capture_screen)
         pill_layout.addWidget(self.screen_btn)
+
+        self.live_btn = self._icon_btn(
+            "eye",
+            "Live screen awareness: periodic screenshots + local VLM (not video)",
+            checkable=True,
+        )
+        self.live_btn.setAccessibleName("Live screen sharing")
+        self.live_btn.toggled.connect(self._on_live_toggled)
+        pill_layout.addWidget(self.live_btn)
+
+        self.keyboard_btn = self._icon_btn(
+            "keyboard",
+            "Virtual keyboard (click keys to type into the active app)",
+            checkable=True,
+        )
+        self.keyboard_btn.setAccessibleName("Virtual keyboard")
+        self.keyboard_btn.toggled.connect(self._on_keyboard_toggled)
+        pill_layout.addWidget(self.keyboard_btn)
 
         self.collapse_button = QPushButton()
         self.collapse_button.setIcon(self._make_icon("chevron_down"))
@@ -763,6 +806,7 @@ class FloatingBar(QFrame):
         if hasattr(self.app_core, "action_executor"):
             self.app_core.action_executor.step_callback = self._on_step
             self.app_core.action_executor.cursor_callback = self._animate_cursor_for_action
+            self.app_core.action_executor.input_event_callback = self._emit_input_event
         self.add_user_message(text)
         self.send_btn.setEnabled(False)
         self.send_btn.hide()
@@ -784,6 +828,15 @@ class FloatingBar(QFrame):
     @Slot(str)
     def _update_step(self, step: str) -> None:
         self.status_text.setText(step)
+
+    def _emit_input_event(self, event: dict) -> None:
+        """Thread-safe bridge: flash keys on the virtual keyboard HUD."""
+        self._cursor_bridge.input_event.emit(event)
+
+    @Slot(object)
+    def _on_input_event(self, event: object) -> None:
+        if isinstance(event, dict):
+            self.keyboard_overlay.flash_typing(event)
 
     def _animate_cursor_for_action(self, bounds: dict[str, int]) -> None:
         left, top = bounds["left"], bounds["top"]
@@ -842,7 +895,24 @@ class FloatingBar(QFrame):
             self.app_core.task_controller.set_task_active(False)
         self.guide.clear()
 
-        if reply.startswith("__GUIDES__:"):
+        if reply.startswith("__ANNOTATIONS__:"):
+            try:
+                items = json.loads(reply[len("__ANNOTATIONS__:"):])
+                if not isinstance(items, list):
+                    raise ValueError("Expected a list of annotations.")
+                if items:
+                    self.guide.show_annotations(items)
+                    self.add_assistant_message(
+                        f"✏️ Drawing {len(items)} annotation(s) over your screen — "
+                        "click-through only; nothing in your apps was modified."
+                    )
+                    self.status_text.setText("Annotations active — Esc or tray to clear")
+                else:
+                    self.guide.clear()
+                    self.add_assistant_message("Cleared on-screen annotations.")
+            except (TypeError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+                self.add_assistant_message(f"Could not draw annotations: {exc}")
+        elif reply.startswith("__GUIDES__:"):
             try:
                 annotations = json.loads(reply[len("__GUIDES__:"):])
                 if not isinstance(annotations, list) or not 1 <= len(annotations) <= 8:
@@ -900,6 +970,7 @@ class FloatingBar(QFrame):
         if not self.guide.isVisible():
             self.status_text.setText("Local model ready")
         self.status_dot.set_status("online")
+        self._refresh_live_indicator()
         self._reset_auto_collapse()
 
     # ---------- Voice ----------
@@ -970,6 +1041,126 @@ class FloatingBar(QFrame):
             self.status_dot.set_status("online")
             self._reset_auto_collapse()
             QTimer.singleShot(2000, lambda: self.status_text.setText("Local model ready"))
+
+    # ---------- Live screen awareness (eye button + sharing indicator) ----------
+
+    def _screen_monitor_status(self) -> dict:
+        try:
+            status = self.app_core.screen_monitor_status()
+            return dict(status) if isinstance(status, dict) else {"running": False}
+        except Exception:  # noqa: BLE001
+            return {"running": False}
+
+    def _refresh_live_indicator(self) -> None:
+        status = self._screen_monitor_status()
+        running = bool(status.get("running") or status.get("sharing"))
+        was_running = getattr(self, "_live_was_running", False)
+        self._live_was_running = running
+        if self.live_btn.isChecked() != running:
+            self.live_btn.blockSignals(True)
+            self.live_btn.setChecked(running)
+            self.live_btn.blockSignals(False)
+        if running:
+            interval = status.get("interval", "?")
+            captures = status.get("captures", 0)
+            self.live_btn.setToolTip(
+                f"Sharing screen: sampled every {interval}s ({captures} capture(s); "
+                "periodic screenshots, not continuous video). Click to stop."
+            )
+            if not self._busy and not self.guide.isVisible():
+                self.status_text.setText(f"Sharing screen · {interval}s sampled")
+                self.status_dot.set_status("listening")
+            if not self._live_timer.isActive():
+                self._live_timer.start()
+        else:
+            self.live_btn.setToolTip(
+                "Live screen awareness: periodic screenshots + local VLM (not video)"
+            )
+            if self._live_timer.isActive():
+                self._live_timer.stop()
+            if was_running and not self._busy and not self.guide.isVisible():
+                self.status_text.setText("Local model ready")
+                self.status_dot.set_status("online")
+
+    def _poll_screen_monitor(self) -> None:
+        self._refresh_live_indicator()
+
+    def _on_live_toggled(self, active: bool) -> None:
+        if active:
+            try:
+                status = self.app_core.start_screen_monitor()
+            except Exception as exc:  # noqa: BLE001
+                self.live_btn.blockSignals(True)
+                self.live_btn.setChecked(False)
+                self.live_btn.blockSignals(False)
+                self.expand()
+                self.add_assistant_message(f"Live screen could not start: {exc}")
+                self._refresh_live_indicator()
+                return
+            self.expand()
+            interval = status.get("interval", "?") if isinstance(status, dict) else "?"
+            self.add_assistant_message(
+                f"👁 Live screen awareness is ON — a screenshot every {interval}s is analyzed by the "
+                "local GenieX VLM. This is periodic sampling, not continuous video. The eye button "
+                "stays white and the status bar shows 'Sharing screen' while active. Click the eye "
+                "again, say 'stop screen sharing', or press the emergency STOP hotkey to stop."
+            )
+        else:
+            try:
+                self.app_core.stop_screen_monitor()
+            except Exception as exc:  # noqa: BLE001
+                self.add_assistant_message(f"Could not stop live screen: {exc}")
+            self.add_assistant_message("Live screen awareness is OFF.")
+        self._refresh_live_indicator()
+
+    # ---------- Virtual keyboard (click-to-type overlay + typing HUD) ----------
+
+    def _on_keyboard_toggled(self, active: bool) -> None:
+        self.keyboard_overlay.set_pinned(bool(active))
+        self.keyboard_btn.setToolTip(
+            "Virtual keyboard is ON — click keys to type into the active app"
+            if active
+            else "Virtual keyboard (click keys to type into the active app)"
+        )
+        if not self._busy and not self.guide.isVisible() and not self._live_was_running:
+            self.status_text.setText(
+                "Virtual keyboard — click keys to type" if active else "Local model ready"
+            )
+            self.status_dot.set_status("online")
+
+    def _desktop_input_for_vk(self):
+        executor = getattr(self.app_core, "action_executor", None)
+        return getattr(executor, "desktop_input", None) if executor is not None else None
+
+    def _input_failure(self, exc: Exception) -> None:
+        self.expand()
+        self.add_assistant_message(f"Virtual keyboard could not send input: {exc}")
+
+    def _on_virtual_key_text(self, char: str) -> None:
+        try:
+            desktop_input = self._desktop_input_for_vk()
+            if desktop_input is None:
+                raise RuntimeError("Desktop input is unavailable in this mode.")
+            desktop_input.type_text(str(char), interval=0.0)
+        except Exception as exc:  # noqa: BLE001
+            self._input_failure(exc)
+
+    def _on_virtual_key_special(self, token: str) -> None:
+        key = {
+            "space": "space", "spacebar": "space",
+            "backspace": "backspace",
+            "enter": "enter", "return": "enter",
+            "tab": "tab", "esc": "esc", "escape": "esc",
+        }.get(str(token).lower())
+        if key is None:
+            return
+        try:
+            desktop_input = self._desktop_input_for_vk()
+            if desktop_input is None:
+                raise RuntimeError("Desktop input is unavailable in this mode.")
+            desktop_input.press_key(key)
+        except Exception as exc:  # noqa: BLE001
+            self._input_failure(exc)
 
     # ---------- Quick actions ----------
 
@@ -1123,6 +1314,13 @@ class FloatingBar(QFrame):
             self._collapse_timer.stop()
             self.guide.clear()
             self.cursor_overlay.close()
+            if hasattr(self, "_live_timer"):
+                self._live_timer.stop()
+            self.keyboard_overlay.close()
+            try:
+                self.app_core.stop_screen_monitor()
+            except Exception:  # noqa: BLE001
+                pass
             self._thread.quit()
             self._thread.wait()
 
