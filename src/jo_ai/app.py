@@ -123,6 +123,25 @@ class JOApp:
             automation_enabled_getter=lambda: bool(self.config.get("automation_enabled", True)) if getattr(self, "config", None) is not None else True,
         )
 
+        # Visual grounding fallback for controls UIA cannot expose
+        # (Electron/custom-rendered UIs). Uses the local VLM only.
+        self.visual_grounder = None
+        try:
+            from jo_ai.vision.grounding import VisualGrounder
+
+            self.visual_grounder = VisualGrounder(
+                model_getter=lambda: self.model,
+                capture_getter=self._get_screen_capture,
+                desktop_getter=lambda: self.desktop,
+                enabled_getter=lambda: bool(
+                    self.config.get("visual_grounding", True)
+                )
+                and self.enable_desktop,
+            )
+            self.action_executor.visual_grounder = self.visual_grounder
+        except Exception:  # noqa: BLE001
+            logger.debug("Visual grounding unavailable.", exc_info=True)
+
     # ---------- Configuration / lifecycle ----------
 
     def _make_adapter(self, model_id: str) -> GenieXAdapter:
@@ -1072,16 +1091,13 @@ class JOApp:
             typed_text = type_match.group(1).strip().strip("\"'")
             target_query = type_match.group(2).strip().strip("\"'")
             element, error = self._resolve_ui_target(target_query)
-            if error:
+            if element is None and not error.startswith("I couldn't find"):
                 return error
-            return self.action_executor.execute({
-                "tool": "type_text",
-                "args": {
-                    "runtime_id": element["runtime_id"],
-                    "name": element.get("name", target_query),
-                    "text": typed_text,
-                },
-            })
+            args = {"name": target_query, "text": typed_text}
+            if element is not None:
+                args["runtime_id"] = element["runtime_id"]
+                args["name"] = element.get("name", target_query)
+            return self.action_executor.execute({"tool": "type_text", "args": args})
 
         # --- Keyboard shortcuts / key presses (must precede generic "press X" click) ---
         key_plan = self._plan_key_command(text)
@@ -1102,15 +1118,13 @@ class JOApp:
         if click_match and " and " not in click_match.group(1).lower():
             target_query = click_match.group(1).strip().strip("\"'")
             element, error = self._resolve_ui_target(target_query)
-            if error:
+            if element is None and not error.startswith("I couldn't find"):
                 return error
-            return self.action_executor.execute({
-                "tool": "click_element",
-                "args": {
-                    "runtime_id": element["runtime_id"],
-                    "name": element.get("name", target_query),
-                },
-            })
+            args = {"name": target_query}
+            if element is not None:
+                args["runtime_id"] = element["runtime_id"]
+                args["name"] = element.get("name", target_query)
+            return self.action_executor.execute({"tool": "click_element", "args": args})
 
         scroll_match = re.match(
             r"^(?:(?:please|can you|could you|would you)\s+)?"
@@ -1121,16 +1135,13 @@ class JOApp:
         if scroll_match and " and " not in scroll_match.group(2).lower():
             target_query = scroll_match.group(2).strip().strip("\"'")
             element, error = self._resolve_ui_target(target_query)
-            if error:
+            if element is None and not error.startswith("I couldn't find"):
                 return error
-            return self.action_executor.execute({
-                "tool": "scroll_element",
-                "args": {
-                    "runtime_id": element["runtime_id"],
-                    "name": element.get("name", target_query),
-                    "direction": scroll_match.group(1).lower(),
-                },
-            })
+            args = {"name": target_query, "direction": scroll_match.group(1).lower()}
+            if element is not None:
+                args["runtime_id"] = element["runtime_id"]
+                args["name"] = element.get("name", target_query)
+            return self.action_executor.execute({"tool": "scroll_element", "args": args})
 
         # --- Skydive-style "show me where X is" (guide without clicking) ---
         m = re.search(
@@ -1670,6 +1681,7 @@ Tools:
 - click_element: {"tool":"click_element","args":{"runtime_id":[...],"name":"exact visible control name"}}
 - type_text: {"tool":"type_text","args":{"runtime_id":[...],"name":"exact visible control name","text":"..."}}
 - scroll_element: {"tool":"scroll_element","args":{"runtime_id":[...],"name":"exact visible control name","direction":"up|down","amount":3}}
+- locate_element: {"tool":"locate_element","args":{"name":"Save button"}} — highlights where a control appears on screen even when UIA cannot see it
 - focus_window: {"tool":"focus_window","args":{"title":"window title"}}
 - open_app: {"tool":"open_app","args":{"app":"notepad"}}
 - keyboard_type: {"tool":"keyboard_type","args":{"text":"..."}}
@@ -1682,6 +1694,10 @@ Tools:
 
 Rules:
 - Use only runtime_id values from the visible controls below; never invent IDs or coordinates.
+- If a control is not in the visible controls list, you may still propose
+  click_element / type_text / scroll_element with only "name" (no runtime_id):
+  JO AI will try to locate it visually on a real screenshot. Use locate_element
+  first when you are unsure the control exists.
 - If the target is missing or ambiguous, output NONE and ask the user to clarify.
 - Use the fewest steps needed, at most five. Do not add steps the user did not request.
 - Relative paths only; file operations are limited to the workspace and approved folders.

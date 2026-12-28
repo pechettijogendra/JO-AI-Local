@@ -62,6 +62,8 @@ _AUTOMATION_TOOLS = {
     "list_folder",
     # On-screen overlays (click-through; never modify other apps)
     "screen_annotation", "clear_annotations",
+    # Visual grounding (screenshot -> VLM -> screen coordinates)
+    "locate_element",
 }
 
 
@@ -109,6 +111,7 @@ class ActionExecutor:
         automation_enabled_getter: Callable[[], bool] | None = None,
         allowed_folders: list[str] | None = None,
         input_event_callback: Callable[[dict[str, Any]], None] | None = None,
+        visual_grounder=None,
     ) -> None:
         self.write_tool = write_tool
         self.terminal = terminal
@@ -126,6 +129,8 @@ class ActionExecutor:
         self.allowed_folders = list(allowed_folders or [])
         # Optional observer for virtual-keyboard typing HUD (thread-safe callers).
         self.input_event_callback = input_event_callback
+        # Optional VisualGrounder for controls UIA cannot expose.
+        self.visual_grounder = visual_grounder
 
     def _notify_input(self, action: str, **fields: Any) -> None:
         callback = getattr(self, "input_event_callback", None)
@@ -361,6 +366,8 @@ class ActionExecutor:
                 return self._type_text(args)
             elif tool == "scroll_element":
                 return self._scroll_element(args)
+            elif tool == "locate_element":
+                return self._locate_element(args)
             elif tool == "highlight_element":
                 return self._highlight_element(args)
             elif tool == "highlight_elements":
@@ -667,7 +674,18 @@ class ActionExecutor:
                 f"__GUIDE__:{r.get('left',0)},{r.get('top',0)},"
                 f"{r.get('right',0)},{r.get('bottom',0)}:{label}"
             )
-        return f"🔍 Could not find a control matching '{args.get('name', '')}' on screen."
+        # UIA found nothing — try locating the control visually instead.
+        try:
+            target = self._ground_target(str(args.get("name", "")))
+        except ActionError as exc:
+            return (
+                f"🔍 Could not find a control matching '{args.get('name', '')}' "
+                f"on screen ({exc})."
+            )
+        return (
+            f"__GUIDE__:{target.left},{target.top},{target.right},{target.bottom}:"
+            f"{target.label} (visual {target.confidence:.0%})"
+        )
 
     def _highlight_elements(self, args: dict[str, Any]) -> str:
         """Return validated UIA bounds for a small multi-target annotation."""
@@ -727,27 +745,108 @@ class ActionExecutor:
             import time
             time.sleep(self.action_delay)
 
+    def _name_arg(self, args: dict[str, Any]) -> str:
+        return str(args.get("name", "") or "").strip()
+
+    def _ground_target(self, description: str):
+        """Ask the visual grounder for a validated screen target."""
+        grounder = getattr(self, "visual_grounder", None)
+        if grounder is None:
+            raise ActionError("Visual grounding is not available.")
+        try:
+            return grounder.locate(description)
+        except Exception as exc:  # noqa: BLE001
+            raise ActionError(str(exc)) from exc
+
+    def _move_cursor_to_bounds(self, bounds: dict[str, int]) -> None:
+        """Animate the OS pointer to a bounds dict (UIA or visual target)."""
+        if not self.cursor_callback:
+            return
+        generation = (
+            self.task_controller.activity_generation if self.task_controller else None
+        )
+        self.cursor_callback(bounds)
+        if (
+            self.task_controller
+            and generation != self.task_controller.activity_generation
+        ):
+            raise InterruptedError("User input interrupted the desktop action")
+
+    def _visual_pointer_click(self, x: int, y: int) -> None:
+        self.desktop_input.click(
+            x, y, button="left", clicks=1, should_stop=self._wait_if_paused
+        )
+        self._notify_input("click", x=x, y=y, button="left", clicks=1)
+
     def _click_element(self, args: dict[str, Any]) -> str:
         if not self.desktop:
             return "❌ Desktop automation not available"
         runtime_id = args.get("runtime_id", [])
-        if not runtime_id:
-            return "❌ click_element requires 'runtime_id'"
-        self._move_cursor_to_element(runtime_id)
-        ok = self.desktop.click_element(runtime_id)
+        name = self._name_arg(args)
+        if runtime_id:
+            self._move_cursor_to_element(runtime_id)
+            ok = self.desktop.click_element(runtime_id)
+            self._pause_after_action()
+            if ok:
+                return "✅ Clicked element"
+            if not name:
+                return "❌ Click failed"
+            # UIA click failed — try visual grounding with the control name.
+        elif not name:
+            return "❌ click_element requires 'runtime_id' or 'name'"
+        return self._visual_click(name)
+
+    def _visual_click(self, name: str) -> str:
+        try:
+            target = self._ground_target(name)
+        except ActionError as exc:
+            return f"❌ Click failed — could not locate '{name}' on screen: {exc}"
+        self._move_cursor_to_bounds(target.bounds)
+        x, y = target.center
+        self._visual_pointer_click(x, y)
         self._pause_after_action()
-        return f"✅ Clicked element" if ok else "❌ Click failed"
+        return f"✅ Clicked '{target.label}' at ({x}, {y}) — {target.note}"
 
     def _type_text(self, args: dict[str, Any]) -> str:
         if not self.desktop:
             return "❌ Desktop automation not available"
         runtime_id = args.get("runtime_id", [])
         text = args.get("text", "")
-        if not runtime_id:
-            return "❌ type_text requires 'runtime_id'"
-        self._move_cursor_to_element(runtime_id)
-        ok = self.desktop.type_text(runtime_id, text)
-        return f"✅ Typed text" if ok else "❌ Type failed"
+        name = self._name_arg(args)
+        if not runtime_id and not name:
+            return "❌ type_text requires 'runtime_id' or 'name'"
+        if runtime_id:
+            self._move_cursor_to_element(runtime_id)
+            ok = self.desktop.type_text(runtime_id, text)
+            if ok:
+                return "✅ Typed text"
+            if not name:
+                return "❌ Type failed"
+        return self._visual_type(name, str(text))
+
+    def _visual_type(self, name: str, text: str) -> str:
+        try:
+            target = self._ground_target(name)
+        except ActionError as exc:
+            return f"❌ Type failed — could not locate '{name}' on screen: {exc}"
+        before = self._focused_value()
+        self._move_cursor_to_bounds(target.bounds)
+        x, y = target.center
+        self._visual_pointer_click(x, y)  # focus the control first
+        self._notify_input("type", text=text)
+        typed = self.desktop_input.type_text(
+            text, should_stop=self._wait_if_paused
+        )
+        after = self._focused_value()
+        self._pause_after_action()
+        x, y = target.center
+        verify = ""
+        if before is not None and after is not None and after != before:
+            verify = " (verified: focused control value changed)"
+        return (
+            f"✅ Typed {typed} characters into '{target.label}' at ({x}, {y})"
+            f" — {target.note}{verify}"
+        )
 
     def _scroll_element(self, args: dict[str, Any]) -> str:
         if not self.desktop:
@@ -755,11 +854,53 @@ class ActionExecutor:
         runtime_id = args.get("runtime_id", [])
         direction = args.get("direction", "down")
         amount = args.get("amount", 3)
-        if not runtime_id:
-            return "❌ scroll_element requires 'runtime_id'"
-        self._move_cursor_to_element(runtime_id)
-        ok = self.desktop.scroll_element(runtime_id, direction, amount)
-        return f"✅ Scrolled {direction}" if ok else "❌ Scroll failed"
+        name = self._name_arg(args)
+        if not runtime_id and not name:
+            return "❌ scroll_element requires 'runtime_id' or 'name'"
+        if runtime_id:
+            self._move_cursor_to_element(runtime_id)
+            ok = self.desktop.scroll_element(runtime_id, direction, amount)
+            if ok:
+                return f"✅ Scrolled {direction}"
+            if not name:
+                return "❌ Scroll failed"
+        return self._visual_scroll(name, direction, amount)
+
+    def _visual_scroll(self, name: str, direction: Any, amount: Any) -> str:
+        try:
+            target = self._ground_target(name)
+        except ActionError as exc:
+            return f"❌ Scroll failed — could not locate '{name}' on screen: {exc}"
+        direction = str(direction or "down").lower()
+        if direction not in {"up", "down"}:
+            direction = "down"
+        try:
+            steps = max(1, min(30, int(amount or 3)))
+        except (TypeError, ValueError):
+            steps = 3
+        wheel = steps * 120 if direction == "up" else -steps * 120
+        self._move_cursor_to_bounds(target.bounds)
+        x, y = target.center
+        self.desktop_input.scroll(
+            wheel, x=x, y=y, should_stop=self._wait_if_paused
+        )
+        self._notify_input("scroll", direction=direction, amount=steps, x=x, y=y)
+        self._pause_after_action()
+        return (
+            f"✅ Scrolled {direction} {steps} step(s) over '{target.label}' "
+            f"at ({x}, {y}) — {target.note}"
+        )
+
+    def _locate_element(self, args: dict[str, Any]) -> str:
+        """Read-only: highlight where the VLM thinks a control is on screen."""
+        name = self._name_arg(args)
+        if not name:
+            raise ActionError("locate_element requires 'name'")
+        target = self._ground_target(name)
+        label = f"{target.label} (visual {target.confidence:.0%})"
+        return (
+            f"__GUIDE__:{target.left},{target.top},{target.right},{target.bottom}:{label}"
+        )
 
     # ---------- Phase 6: global pointer / keyboard tools ----------
 

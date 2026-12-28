@@ -99,11 +99,11 @@ settings are saved in the local JO AI configuration.
 | Voice input | Captures one utterance through Windows `System.Speech`; sends the recognized text after capture finishes. It is not a continuous audio stream. |
 | Spoken responses | Optional Windows SAPI text-to-speech. This is separate from model-generated streaming speech. |
 | Screen awareness | `/vision [question]` captures the desktop in memory, scales it to at most 1920×1080, and sends one image to a selected GenieX VLM over a loopback-only endpoint. The image is not saved by this feature. This is on-demand analysis, not a live video stream. `/screen` remains an active-window screenshot-to-file command. |
-| Desktop actions | Click, type, and scroll supported UIA controls. Targets must be visible, enabled, and resolvable by name/runtime ID. |
+| Desktop actions | Click, type, and scroll supported UIA controls. Targets must be visible, enabled, and resolvable by name/runtime ID. When UIA cannot resolve a control (Electron/custom-rendered UIs), the local VLM can locate it visually on a real screenshot and JO AI clicks/types/scrolls at the validated on-screen position, reporting that the UI effect is unverified. Disable with `visual_grounding = false`. |
 | Plans and approval | Multi-step plans are limited to five actions. UI-changing actions require one approval for the plan; execution stops after a failed step. |
 | Stop/cancel | The Stop control can cancel listening or prevent later plan steps from running. A synchronous UIA call already in progress is not preempted. |
 | Cursor | The visible cursor animation moves the physical OS pointer to the target before UIA acts. Slow, balanced, and fast cursor speeds are configurable. UIA performs the click/type/scroll operation; the pointer animation itself does not synthesize clicks. |
-| Guidance | Highlights up to eight validated, visible UIA targets with numbered labels, rectangles, and arrows. The transparent overlay does not intercept mouse input; clear it from the tray menu or with Stop/Escape. |
+| Guidance | Highlights up to eight validated, visible UIA targets with numbered labels, rectangles, and arrows. `locate_element` can also highlight a control the VLM finds visually when UIA cannot see it. The transparent overlay does not intercept mouse input; clear it from the tray menu or with Stop/Escape. |
 | User takeover | While a task is active, system-wide physical keyboard and mouse input pauses/yields the task; injected agent input is ignored. User input during cursor travel interrupts that movement before the UIA action. A synchronous UIA call already in progress cannot be preempted. |
 | Action speed | Deliberate, balanced, and fast settings change inter-action delay. Cursor speed is a separate setting that changes physical pointer travel duration. Neither setting changes model inference speed. |
 
@@ -229,8 +229,11 @@ be tested before implementation depends on it.
 
 6. **Continue hardening desktop control and user takeover**
    - Keep UIA as the preferred target mechanism where controls are accessible.
-     Add a separately reviewed visual-grounding path for controls that UIA
-     cannot expose; do not let the model invent unverified targets.
+     A visual-grounding path now exists (`vision/grounding.py`): the local VLM
+     returns a bounding box on a real screenshot, the box is validated and
+     mapped to screen coordinates, and results are reported as visually
+     located with unverified UI effect. Continue reviewing its accuracy and
+     failure modes; the model still cannot invent unverified targets.
    - JO AI now animates the physical OS pointer at a configurable speed and
      monitors system-wide physical keyboard/mouse input while a task is active.
      Continue testing takeover across real applications and display setups.

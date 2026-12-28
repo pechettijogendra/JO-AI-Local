@@ -50,6 +50,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # --- Automation ---
     "automation_enabled": True,
     "allowed_folders": [],             # extra folders allowed for file tools
+    "visual_grounding": True,          # locate UIA-invisible controls via the local VLM
     "emergency_stop_hotkey": "<ctrl>+<alt>+<esc>",  # global emergency STOP hotkey
     # --- UI ---
     "theme": "dark",                   # dark | light
@@ -197,6 +198,10 @@ class Config:
     @property
     def automation_enabled(self) -> bool:
         return bool(self.data.get("automation_enabled", True))
+
+    @property
+    def visual_grounding(self) -> bool:
+        return bool(self.data.get("visual_grounding", True))
 
     @property
     def emergency_stop_hotkey(self) -> str:

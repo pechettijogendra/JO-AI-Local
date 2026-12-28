@@ -1716,6 +1716,10 @@ class FloatingBar(QFrame):
         pause_check.setChecked(bool(cfg.get("pause_on_user_input", True)) if cfg else True)
         form.addRow("", pause_check)
 
+        grounding_check = QCheckBox("Visual grounding (find controls UIA can't see)")
+        grounding_check.setChecked(bool(cfg.get("visual_grounding", True)) if cfg else True)
+        form.addRow("", grounding_check)
+
         pos_labels = {
             "top-center": "Top center", "top-left": "Top left", "top-right": "Top right",
             "bottom-center": "Bottom center", "bottom-left": "Bottom left",
@@ -1763,6 +1767,7 @@ class FloatingBar(QFrame):
             if cfg is not None:
                 try:
                     cfg.set("notch_autohide_seconds", int(autohide_spin.value()))
+                    cfg.set("visual_grounding", grounding_check.isChecked())
                 except Exception:  # noqa: BLE001
                     pass
             self._arm_autohide()
