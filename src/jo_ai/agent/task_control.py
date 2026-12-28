@@ -33,6 +33,11 @@ class TaskController:
     def cancelled(self) -> bool:
         return self._cancel.is_set()
 
+    @property
+    def cancel_event(self) -> threading.Event:
+        """The underlying Event so long-running tools can poll for cancel."""
+        return self._cancel
+
     def set_task_active(self, active: bool) -> None:
         """Enable takeover monitoring only while a task is running."""
         with self._lock:

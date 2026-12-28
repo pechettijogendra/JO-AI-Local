@@ -536,7 +536,20 @@ class ActionExecutor:
             raise ActionError("run_command requires 'command'")
         # Split into args array (no shell=True)
         parts = cmd.split()
-        result = self.terminal.run(parts)
+        timeout = args.get("timeout")
+        try:
+            timeout = int(timeout) if timeout is not None else None
+        except (TypeError, ValueError):
+            timeout = None
+        if timeout is not None:
+            timeout = max(5, min(timeout, 600))
+        task = self.task_controller
+        cancel_event = getattr(task, "cancel_event", None) if task is not None else None
+        if self.step_callback:
+            self.step_callback(f"⌨ {cmd[:40]}")
+        result = self.terminal.run(parts, timeout=timeout, cancel_event=cancel_event)
+        if getattr(result, "cancelled", False):
+            return f"⏹️ Command cancelled by user: {cmd}\n{result.stdout}\n{result.stderr}"
         if result.timed_out:
             return f"⏱️ Command timed out: {cmd}\n{result.stdout}\n{result.stderr}"
         return (

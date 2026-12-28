@@ -7,7 +7,9 @@ Output is captured and capped to prevent memory issues.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ class CommandResult:
     stderr: str
     timed_out: bool
     duration_seconds: float
+    cancelled: bool = False
 
 
 class TerminalTool:
@@ -80,22 +83,45 @@ class TerminalTool:
 
         return True, "OK"
 
+    @staticmethod
+    def _kill_tree(proc: subprocess.Popen) -> None:
+        """Kill the process and its children (npm/node spawn subprocesses)."""
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=10,
+                )
+            else:
+                import signal
+
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
     def run(
         self,
         command: list[str],
         *,
         cwd: str | None = None,
         timeout: int | None = None,
+        cancel_event=None,
     ) -> CommandResult:
         """Run *command* and capture output.
 
         Args:
             command: Executable + argument array (never shell=True).
             cwd: Working directory (defaults to workspace root).
-            timeout: Seconds before killing the process.
+            timeout: Seconds before killing the process tree.
+            cancel_event: Optional Event-like object; when set, the process
+                tree is killed promptly and ``cancelled`` is returned True.
 
         Returns:
-            CommandResult with exit code, stdout, stderr, timeout flag.
+            CommandResult with exit code, stdout, stderr, timeout/cancel flags.
         """
         allowed, reason = self.is_allowed(command)
         if not allowed:
@@ -113,34 +139,65 @@ class TerminalTool:
             raise TerminalError(f"Working directory does not exist: {workdir}")
 
         timeout_sec = timeout if timeout is not None else self.timeout_default
-        import time
-
         start = time.time()
         timed_out = False
+        cancelled = False
+        stdout = ""
+        stderr = ""
 
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 command,
                 cwd=str(workdir),
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_sec,
                 encoding="utf-8",
                 errors="replace",
+                start_new_session=(os.name != "nt"),
             )
-            exit_code = proc.returncode
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = None
-            stdout = exc.stdout.decode("utf-8", errors="replace") if exc.stdout else ""
-            stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else ""
-            stderr += f"\nCommand timed out after {timeout_sec} seconds."
         except FileNotFoundError as exc:
             raise TerminalError(f"Executable not found: {command[0]}") from exc
         except Exception as exc:  # noqa: BLE001
             raise TerminalError(f"Command failed: {exc}") from exc
+
+        deadline = start + timeout_sec
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    self._kill_tree(proc)
+                    break
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    timed_out = True
+                    self._kill_tree(proc)
+                    break
+                try:
+                    stdout, stderr = proc.communicate(
+                        timeout=min(0.25, max(remaining, 0.05))
+                    )
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
+            if cancelled or timed_out:
+                # Drain whatever output the killed process managed to emit.
+                try:
+                    out, err = proc.communicate(timeout=10)
+                    stdout = out or ""
+                    stderr = err or ""
+                except Exception:  # noqa: BLE001
+                    pass
+            exit_code = proc.returncode
+        except Exception as exc:  # noqa: BLE001
+            self._kill_tree(proc)
+            raise TerminalError(f"Command failed: {exc}") from exc
+
+        if cancelled:
+            stderr += "\nCommand cancelled by user."
+        elif timed_out:
+            stderr += f"\nCommand timed out after {timeout_sec} seconds."
 
         duration = time.time() - start
 
@@ -155,20 +212,21 @@ class TerminalTool:
             command=command,
             cwd=str(workdir),
             exit_code=exit_code,
-            stdout=stdout,
-            stderr=stderr,
+            stdout=stdout or "",
+            stderr=stderr or "",
             timed_out=timed_out,
             duration_seconds=round(duration, 3),
+            cancelled=cancelled,
         )
 
-    def run_python(self, script_path: str, args: list[str] | None = None) -> CommandResult:
+    def run_python(self, script_path: str, args: list[str] | None = None, **kwargs) -> CommandResult:
         """Run a Python script inside the workspace."""
         cmd = ["python", script_path]
         if args:
             cmd.extend(args)
-        return self.run(cmd)
+        return self.run(cmd, **kwargs)
 
-    def run_git(self, args: list[str]) -> CommandResult:
+    def run_git(self, args: list[str], **kwargs) -> CommandResult:
         """Run a git command inside the workspace."""
         cmd = ["git"] + args
-        return self.run(cmd)
+        return self.run(cmd, **kwargs)

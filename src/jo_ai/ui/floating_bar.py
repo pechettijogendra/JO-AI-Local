@@ -120,24 +120,49 @@ def apply_core_settings(
         core.task_controller.pause_on_user_input = bool(pause_on_user_input)
 
 
+class _StreamCancel:
+    """Duck-typed cancel_event for chat_stream: UI stop OR task cancel."""
+
+    def __init__(self, event: threading.Event, task_controller) -> None:
+        self._event = event
+        self._task = task_controller
+
+    def is_set(self) -> bool:
+        if self._event.is_set():
+            return True
+        task = self._task
+        try:
+            return bool(task is not None and task.cancelled)
+        except Exception:  # noqa: BLE001
+            return False
+
+
 class _Worker(QObject):
     """Runs JOApp.handle_request on a background thread."""
 
     request = Signal(str, str)   # request_id, text
     finished = Signal(str, str)  # request_id, response
+    delta = Signal(str, str)     # request_id, streamed text piece
     voice_requested = Signal(object)
     voice_finished = Signal(object)
 
     def __init__(self, app_core) -> None:
         super().__init__()
         self.app_core = app_core
+        self.cancel_event = threading.Event()
         self.request.connect(self.run_request)
         self.voice_requested.connect(self.run_voice)
 
     @Slot(str, str)
     def run_request(self, request_id: str, text: str) -> None:
+        task = getattr(self.app_core, "task_controller", None)
+        cancel = _StreamCancel(self.cancel_event, task)
         try:
-            reply = self.app_core.handle_request(text)
+            reply = self.app_core.handle_request(
+                text,
+                on_delta=lambda piece: self.delta.emit(request_id, piece),
+                cancel_event=cancel,
+            )
         except Exception as exc:  # noqa: BLE001
             reply = f"❌ Error: {exc}"
         self.finished.emit(request_id, reply)
@@ -175,6 +200,9 @@ class FloatingBar(QFrame):
         self._drag_pos = None
         self._press_pos = None
         self._pending_texts: list[str] = []
+        self._stream_bubble = None
+        self._stream_row = None
+        self._stream_text = ""
         self._peek_hidden = False
         self._busy_since: float | None = None
         self._panel_h = PANEL_H
@@ -233,6 +261,7 @@ class FloatingBar(QFrame):
         self._worker.moveToThread(self._thread)
         self._thread.finished.connect(self._worker.deleteLater)
         self._worker.finished.connect(self._on_request_finished)
+        self._worker.delta.connect(self._on_stream_delta)
         self._worker.voice_finished.connect(self._on_voice_finished)
         self._thread.start()
 
@@ -1118,6 +1147,10 @@ class FloatingBar(QFrame):
         self._sync_busy()
         self._collapse_timer.stop()
         self._autohide_timer.stop()
+        self._worker.cancel_event.clear()
+        self._stream_text = ""
+        self._stream_bubble = None
+        self._stream_row = None
         self._busy_since = time.monotonic()
         self._elapsed_timer.start()
         self._step_status = False
@@ -1146,6 +1179,80 @@ class FloatingBar(QFrame):
             return
         elapsed = int(time.monotonic() - (self._busy_since or 0))
         self._set_status(f"JO is working · {elapsed}s")
+
+    # ---------- Streaming reply ----------
+
+    _PROTOCOL_PREFIXES = ("__ANNOTATIONS__:", "__GUIDES__:", "__GUIDE__:")
+
+    def _ensure_stream_bubble(self) -> ChatBubble:
+        """Create (once) the live assistant bubble that deltas update."""
+        if self._stream_bubble is not None:
+            return self._stream_bubble
+        bubble = ChatBubble("…", is_user=False)
+        bubble.setMaximumWidth(PANEL_W - 64)
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(bubble)
+        row_layout.addStretch()
+        self.chat_layout.insertWidget(self.chat_layout.count() - 1, row)
+        self._trim_chat()
+        self._stream_bubble = bubble
+        self._stream_row = row
+        return bubble
+
+    @Slot(str, str)
+    def _on_stream_delta(self, request_id: str, piece: str) -> None:
+        """Append a streamed piece to the live bubble (GUI thread)."""
+        if not self._request_active or not piece:
+            return
+        self._stream_text += piece
+        # Internal protocol payloads are never shown raw.
+        if self._stream_text.lstrip().startswith("__"):
+            return
+        try:
+            bubble = self._ensure_stream_bubble()
+            bubble.label.setText(self._stream_text)
+        except RuntimeError:
+            self._stream_bubble = None
+            self._stream_row = None
+            return
+        self._scroll_to_bottom()
+
+    def _discard_stream_bubble(self) -> None:
+        row = self._stream_row
+        self._stream_bubble = None
+        self._stream_row = None
+        self._stream_text = ""
+        if row is not None:
+            try:
+                self.chat_layout.removeWidget(row)
+                row.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _finalize_stream_reply(self, reply: str) -> bool:
+        """Reuse the live bubble for the final text. Returns True if handled."""
+        bubble = self._stream_bubble
+        row = self._stream_row
+        self._stream_bubble = None
+        self._stream_row = None
+        self._stream_text = ""
+        if bubble is None:
+            return False
+        if reply.startswith(self._PROTOCOL_PREFIXES) or not reply.strip():
+            try:
+                self.chat_layout.removeWidget(row)
+                row.deleteLater()
+            except RuntimeError:
+                pass
+            return True
+        try:
+            bubble.label.setText(reply)
+        except RuntimeError:
+            return False
+        self._scroll_to_bottom()
+        return True
 
     def _on_step(self, step: str) -> None:
         """Live task timeline update from the worker thread."""
@@ -1205,6 +1312,7 @@ class FloatingBar(QFrame):
     def _stop_task(self) -> None:
         """Skydive-style Stop: cancel active task without closing notch."""
         self._pending_texts.clear()
+        self._worker.cancel_event.set()
         if self._voice_listening:
             self._voice_cancel_event.set()
             self.stop_btn.setEnabled(False)
@@ -1234,6 +1342,8 @@ class FloatingBar(QFrame):
         if hasattr(self.app_core, "task_controller"):
             self.app_core.task_controller.set_task_active(False)
         self.guide.clear()
+        if reply.startswith(self._PROTOCOL_PREFIXES):
+            self._discard_stream_bubble()
 
         if reply.startswith("__ANNOTATIONS__:"):
             try:
@@ -1298,7 +1408,8 @@ class FloatingBar(QFrame):
             except (IndexError, ValueError, RuntimeError) as exc:
                 self.add_assistant_message(f"Could not render screen guide: {exc}")
         else:
-            self.add_assistant_message(reply)
+            if not self._finalize_stream_reply(reply):
+                self.add_assistant_message(reply)
 
         self._finish_activity_ui()
         self._dispatch_next()

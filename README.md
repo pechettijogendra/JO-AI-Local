@@ -41,7 +41,7 @@ Text input OR one-shot microphone capture
           v
    GenieX OpenAI-compatible local chat endpoint
    http://127.0.0.1:18181/v1/chat/completions
-   stream=false; text messages only
+   SSE streaming when the UI supplies on_delta; text messages only
 ```
 
 The capsule runs the Qt UI on the main thread. Model and speech requests run
@@ -94,8 +94,8 @@ settings are saved in the local JO AI configuration.
 
 | Area | Current behavior |
 |---|---|
-| Capsule UI | Always-on-top floating notch, expandable chat, system-tray controls, and global show/hide hotkey. |
-| Text chat | Sends completed text requests to the local GenieX chat endpoint. |
+| Capsule UI | Always-on-top floating notch with 6 dock presets or a remembered dragged position, optional auto-hide edge tab, expandable streaming chat, message queue while busy, system-tray controls, and global show/hide hotkey. |
+| Text chat | Streams replies token-by-token from the local GenieX chat endpoint into a live bubble; falls back to a complete reply when streaming is unavailable. |
 | Voice input | Captures one utterance through Windows `System.Speech`; sends the recognized text after capture finishes. It is not a continuous audio stream. |
 | Spoken responses | Optional Windows SAPI text-to-speech. This is separate from model-generated streaming speech. |
 | Screen awareness | `/vision [question]` captures the desktop in memory, scales it to at most 1920×1080, and sends one image to a selected GenieX VLM over a loopback-only endpoint. The image is not saved by this feature. This is on-demand analysis, not a live video stream. `/screen` remains an active-window screenshot-to-file command. |
@@ -107,7 +107,9 @@ settings are saved in the local JO AI configuration.
 | User takeover | While a task is active, system-wide physical keyboard and mouse input pauses/yields the task; injected agent input is ignored. User input during cursor travel interrupts that movement before the UIA action. A synchronous UIA call already in progress cannot be preempted. |
 | Action speed | Deliberate, balanced, and fast settings change inter-action delay. Cursor speed is a separate setting that changes physical pointer travel duration. Neither setting changes model inference speed. |
 
-The current chat adapter sends `stream: false`. Image input is supported only
+The capsule streams model output over SSE when available (`chat_stream`);
+the console path and action planning still use non-streaming `chat()`.
+Image input is supported only
 when the selected GenieX model ID is a VLM. Use `/vision [question]` for
 explicit, one-shot desktop analysis; screenshots are sent only to a
 loopback GenieX endpoint and are not added to chat history or written to disk.
