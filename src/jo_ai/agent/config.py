@@ -53,12 +53,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "emergency_stop_hotkey": "<ctrl>+<alt>+<esc>",  # global emergency STOP hotkey
     # --- UI ---
     "theme": "dark",                   # dark | light
+    # --- Notch ---
+    "notch_position": "top-center",    # top-center|top-left|top-right|bottom-center|bottom-left|bottom-right|custom
+    "notch_x": 0,                      # custom dragged position (collapsed pill top-left)
+    "notch_y": 18,
+    "notch_autohide_seconds": 0,       # 0 = off; slide notch into edge tab after idle
 }
 
 _ACTION_SPEEDS = {"deliberate", "balanced", "fast"}
 _CURSOR_SPEEDS = {"slow", "balanced", "fast"}
 _THEMES = {"dark", "light"}
 _CAPTURE_MODES = {"full_screen", "active_window"}
+NOTCH_POSITIONS = {
+    "top-center", "top-left", "top-right",
+    "bottom-center", "bottom-left", "bottom-right",
+    "custom",
+}
 
 
 def _clamp_number(value: Any, default: float, lo: float, hi: float) -> float:
@@ -206,3 +216,20 @@ class Config:
         return {"slow": 650, "balanced": 320, "fast": 140}.get(
             self.cursor_speed, 320
         )
+
+    # ---------- Notch ----------
+
+    @property
+    def notch_position(self) -> str:
+        pos = str(self.data.get("notch_position", "top-center")).lower()
+        return pos if pos in NOTCH_POSITIONS else "top-center"
+
+    @property
+    def notch_autohide_seconds(self) -> int:
+        return _clamp_int(self.data.get("notch_autohide_seconds"), 0, 0, 86400)
+
+    @property
+    def notch_custom_pos(self) -> tuple[int, int]:
+        x = _clamp_int(self.data.get("notch_x"), 0, -100000, 100000)
+        y = _clamp_int(self.data.get("notch_y"), 18, -100000, 100000)
+        return x, y

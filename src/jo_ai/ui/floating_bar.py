@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +70,14 @@ from jo_ai.ui.virtual_keyboard import VirtualKeyboardOverlay
 
 PILL_W, PILL_H = 440, 54
 PANEL_W, PANEL_H = 480, 460
-EXPANDED_W, EXPANDED_H = PANEL_W, PILL_H + PANEL_H
+EXPANDED_W = PANEL_W
+PEEK_TAB_H = 6          # visible sliver height when auto-hidden
+EDGE_MARGIN = 14        # gap between notch and screen edge
+MAX_CHAT_ROWS = 300     # trim oldest bubbles so long sessions stay fast
+NOTCH_PRESETS = [
+    "top-center", "top-left", "top-right",
+    "bottom-center", "bottom-left", "bottom-right",
+]
 
 
 def apply_core_settings(
@@ -156,13 +164,24 @@ class FloatingBar(QFrame):
     def __init__(self, app_core, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.app_core = app_core
+        self._config = getattr(app_core, "config", None)
         self._expanded = False
+        self._request_active = False
+        self._voice_active = False
         self._busy = False
         self._voice_listening = False
         self._voice_cancel_event = threading.Event()
         self._request_counter = 0
         self._drag_pos = None
         self._press_pos = None
+        self._pending_texts: list[str] = []
+        self._peek_hidden = False
+        self._busy_since: float | None = None
+        self._panel_h = PANEL_H
+        self._dock_bottom = False
+        self._last_rect = QRect(0, EDGE_MARGIN, PILL_W, PILL_H)
+        self._anim_pos: QPropertyAnimation | None = None
+        self._anim_size: QPropertyAnimation | None = None
 
         # Frameless, always on top, translucent
         self.setWindowFlags(
@@ -175,15 +194,23 @@ class FloatingBar(QFrame):
 
         # Start at collapsed size (no setFixedSize so animation can run)
         self.setMinimumSize(PILL_W, PILL_H)
-        self.setMaximumSize(EXPANDED_W, EXPANDED_H)
+        self.setMaximumSize(EXPANDED_W, PANEL_H + PILL_H + EDGE_MARGIN * 2)
         self.resize(PILL_W, PILL_H)
-        self._position_at_notch()
+        self._apply_saved_geometry(animate=False)
 
         # Auto-collapse timer (resets on activity)
         self._collapse_timer = QTimer(self)
         self._collapse_timer.setSingleShot(True)
         self._collapse_timer.setInterval(20000)
         self._collapse_timer.timeout.connect(self._on_idle_timeout)
+
+        # Auto-hide (temporary hide) + busy elapsed timers
+        self._autohide_timer = QTimer(self)
+        self._autohide_timer.setSingleShot(True)
+        self._autohide_timer.timeout.connect(self._on_autohide_timeout)
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._on_elapsed_tick)
 
         # Skydive-style on-screen guidance overlay
         self.guide = GuideOverlay()
@@ -197,6 +224,7 @@ class FloatingBar(QFrame):
 
         # System tray icon (Show/Hide/Quit)
         self._tray = None
+        self._tray_autohide_action = None
         self._setup_tray()
 
         # Worker thread for model/action calls
@@ -217,39 +245,238 @@ class FloatingBar(QFrame):
         self._live_timer.timeout.connect(self._poll_screen_monitor)
         self._refresh_live_indicator()
 
-    # ---------- Geometry & mask ----------
+    # ---------- Geometry, position presets & mask ----------
 
-    def _position_at_notch(self) -> None:
-        screen = QApplication.primaryScreen()
-        if screen:
-            geom = screen.geometry()
-            self.move(geom.center().x() - self.width() // 2, 18)
+    def _screen_rect(self) -> QRect:
+        screen = QApplication.screenAt(self.pos()) or QApplication.primaryScreen()
+        return screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+
+    def _current_preset(self) -> str:
+        cfg = self._config
+        if cfg is None:
+            return "top-center"
+        try:
+            return cfg.notch_position
+        except Exception:  # noqa: BLE001
+            return "top-center"
+
+    def _panel_height_for(self, screen: QRect) -> int:
+        """Chat panel height clamped so the expanded notch never overflows."""
+        available = screen.height() - PILL_H - EDGE_MARGIN * 2 - 8
+        return max(240, min(PANEL_H, available))
+
+    def _target_geometry(self, expanded: bool) -> QRect:
+        """Rect the notch should occupy for the saved position preset."""
+        screen = self._screen_rect()
+        preset = self._current_preset()
+        w = PANEL_W if expanded else PILL_W
+        h = (PILL_H + self._panel_h) if expanded else PILL_H
+        self._panel_h = self._panel_height_for(screen)
+        if expanded:
+            h = PILL_H + self._panel_h
+
+        margin = EDGE_MARGIN
+        if preset == "custom":
+            x, y = self._config.notch_custom_pos if self._config else (0, margin)
+            cx = x + PILL_W // 2
+            cy = y + PILL_H // 2
+            dock_bottom = cy > screen.center().y()
+            left = cx - w // 2
+            if dock_bottom:
+                top = y + PILL_H - h
+            else:
+                top = y
+        else:
+            dock_bottom = preset.startswith("bottom")
+            if preset.endswith("left"):
+                left = screen.left() + margin
+            elif preset.endswith("right"):
+                left = screen.right() - margin - w + 1
+            else:
+                left = screen.center().x() - w // 2
+            if dock_bottom:
+                top = screen.bottom() - margin - h + 1
+            else:
+                top = screen.top() + margin
+
+        left = max(screen.left() + 4, min(left, screen.right() - w + 4))
+        top = max(screen.top() + 4, min(top, screen.bottom() - h + 4))
+        self._dock_bottom = dock_bottom
+        return QRect(left, top, w, h)
+
+    def _apply_saved_geometry(self, animate: bool = True) -> None:
+        """Move/size the notch to its saved preset (or dragged custom spot)."""
+        rect = self._target_geometry(self._expanded)
+        self._last_rect = rect
+        if animate and self.isVisible():
+            self._animate_geometry(rect)
+        else:
+            self.move(rect.topLeft())
+            self.resize(rect.size())
+
+    def set_notch_position(self, preset: str) -> None:
+        """Switch dock preset (or 'custom'), persist it and re-dock smoothly."""
+        preset = str(preset or "").lower()
+        if preset not in NOTCH_PRESETS and preset != "custom":
+            preset = "top-center"
+        if self._config is not None:
+            try:
+                self._config.set("notch_position", preset)
+            except Exception:  # noqa: BLE001
+                pass
+        self._apply_saved_geometry(animate=True)
+
+    def _save_custom_position(self) -> None:
+        """Persist the current dragged position as the custom anchor."""
+        if self._config is None or self._expanded:
+            return
+        try:
+            self._config.set("notch_position", "custom")
+            self._config.set("notch_x", int(self.pos().x()))
+            self._config.set("notch_y", int(self.pos().y()))
+        except Exception:  # noqa: BLE001
+            pass
 
     def _rounded_mask(self, size: QSize) -> QRegion:
         path = QPainterPath()
         path.addRoundedRect(QRectF(0, 0, size.width(), size.height()), RADIUS_XL, RADIUS_XL)
         return QRegion(path.toFillPolygon().toPolygon())
 
+    def _arrange_children(self) -> None:
+        """Place pill/panel inside the widget; bottom docks put the panel above."""
+        if not hasattr(self, "pill"):
+            return
+        expanded_h = PILL_H + self._panel_h
+        if self._expanded and self._dock_bottom:
+            self.panel.setGeometry(0, 0, PANEL_W, self._panel_h)
+            self.pill.setGeometry(0, self._panel_h, PANEL_W, PILL_H)
+        elif self._expanded:
+            self.pill.setGeometry(0, 0, PANEL_W, PILL_H)
+            self.panel.setGeometry(0, PILL_H, PANEL_W, self._panel_h)
+        else:
+            self.pill.setGeometry(0, 0, PILL_W, PILL_H)
+
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
         self.setMask(self._rounded_mask(self.size()))
-        # Keep horizontally centered while expanding/collapsing
-        screen = QApplication.primaryScreen()
-        if screen:
-            self.move(screen.geometry().center().x() - self.width() // 2, 18)
+        self._arrange_children()
+
+    # ---------- Animated geometry ----------
+
+    def _animate_geometry(self, rect: QRect, duration: int = 180) -> None:
+        if self._anim_pos is not None:
+            self._anim_pos.stop()
+        if self._anim_size is not None:
+            self._anim_size.stop()
+        self._anim_pos = QPropertyAnimation(self, b"pos", self)
+        self._anim_pos.setDuration(duration)
+        self._anim_pos.setStartValue(self.pos())
+        self._anim_pos.setEndValue(rect.topLeft())
+        self._anim_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_size = QPropertyAnimation(self, b"size", self)
+        self._anim_size.setDuration(duration)
+        self._anim_size.setStartValue(self.size())
+        self._anim_size.setEndValue(rect.size())
+        self._anim_size.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_pos.start()
+        self._anim_size.start()
+
+    # ---------- Temporary hide (peek tab) ----------
+
+    def _arm_autohide(self) -> None:
+        seconds = 0
+        if self._config is not None:
+            try:
+                seconds = int(self._config.notch_autohide_seconds)
+            except Exception:  # noqa: BLE001
+                seconds = 0
+        if seconds > 0 and not self._expanded and not self._busy and self.isVisible():
+            self._autohide_timer.start(seconds * 1000)
+        else:
+            self._autohide_timer.stop()
+
+    def _on_autohide_timeout(self) -> None:
+        if (
+            not self.isVisible()
+            or self._expanded
+            or self._busy
+            or self._voice_active
+            or self._peek_hidden
+        ):
+            self._arm_autohide()
+            return
+        self._peek_hide()
+
+    def _peek_hide(self) -> None:
+        """Slide the collapsed notch until only a thin tab stays on the edge."""
+        if self._peek_hidden or self._expanded or not self.isVisible():
+            return
+        screen = self._screen_rect()
+        h = self.height()
+        dock_bottom = self.pos().y() + h // 2 > screen.center().y()
+        if dock_bottom:
+            target_y = screen.bottom() - PEEK_TAB_H + 1
+        else:
+            target_y = screen.top() - h + PEEK_TAB_H
+        self._peek_hidden = True
+        self._autohide_timer.stop()
+        if self._anim_pos is not None:
+            self._anim_pos.stop()
+        self._anim_pos = QPropertyAnimation(self, b"pos", self)
+        self._anim_pos.setDuration(160)
+        self._anim_pos.setStartValue(self.pos())
+        self._anim_pos.setEndValue(QPoint(self.pos().x(), target_y))
+        self._anim_pos.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._anim_pos.start()
+
+    def _peek_restore(self) -> None:
+        """Slide the notch back from the edge tab to its saved position."""
+        if not self._peek_hidden:
+            return
+        self._peek_hidden = False
+        rect = self._target_geometry(False)
+        self._last_rect = rect
+        if self._anim_pos is not None:
+            self._anim_pos.stop()
+        if self._anim_size is not None:
+            self._anim_size.stop()
+        self.resize(QSize(PILL_W, PILL_H))
+        self._arrange_children()
+        self._anim_pos = QPropertyAnimation(self, b"pos", self)
+        self._anim_pos.setDuration(160)
+        self._anim_pos.setStartValue(self.pos())
+        self._anim_pos.setEndValue(rect.topLeft())
+        self._anim_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_pos.start()
+        self._arm_autohide()
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        if self._peek_hidden:
+            self._peek_restore()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        super().leaveEvent(event)
 
     # ---------- Public show/hide (hotkey) ----------
 
     def show_notch(self) -> None:
+        self._peek_hidden = False
+        if not self.isVisible():
+            self._apply_saved_geometry(animate=False)
         self.show()
         self.raise_()
-        self.activateWindow()
+        self._arm_autohide()
 
     def hide_notch(self) -> None:
+        self._peek_hidden = False
+        self._autohide_timer.stop()
         self.hide()
 
     def toggle_notch(self) -> None:
-        if self.isVisible():
+        if self._peek_hidden:
+            self._peek_restore()
+        elif self.isVisible():
             self.hide_notch()
         else:
             self.show_notch()
@@ -264,6 +491,34 @@ class FloatingBar(QFrame):
             menu = QMenu()
             show_action = menu.addAction("Show / Hide JO AI (Ctrl+J)")
             show_action.triggered.connect(self.toggle_notch)
+
+            position_menu = menu.addMenu("Notch position")
+            from PySide6.QtGui import QActionGroup
+            position_group = QActionGroup(position_menu)
+            position_group.setExclusive(True)
+            current = self._current_preset()
+            for preset in NOTCH_PRESETS + ["custom"]:
+                label = preset.replace("-", " ").title()
+                action = position_menu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(current == preset)
+                position_group.addAction(action)
+                action.triggered.connect(
+                    lambda _checked=False, p=preset: self.set_notch_position(p)
+                )
+
+            seconds = 0
+            if self._config is not None:
+                try:
+                    seconds = int(self._config.notch_autohide_seconds)
+                except Exception:  # noqa: BLE001
+                    seconds = 0
+            autohide_action = menu.addAction("Auto-hide when idle (2 min)")
+            autohide_action.setCheckable(True)
+            autohide_action.setChecked(seconds > 0)
+            autohide_action.triggered.connect(self._on_tray_autohide_toggled)
+            self._tray_autohide_action = autohide_action
+
             clear_action = menu.addAction("Clear guide / annotations")
             clear_action.triggered.connect(self.guide.clear)
             quit_action = menu.addAction("Quit JO AI")
@@ -276,6 +531,15 @@ class FloatingBar(QFrame):
             self._tray = tray
         except Exception:  # noqa: BLE001
             self._tray = None
+
+    def _on_tray_autohide_toggled(self, checked: bool) -> None:
+        if self._config is None:
+            return
+        try:
+            self._config.set("notch_autohide_seconds", 120 if checked else 0)
+        except Exception:  # noqa: BLE001
+            pass
+        self._arm_autohide()
 
     # ---------- UI construction ----------
 
@@ -432,6 +696,7 @@ class FloatingBar(QFrame):
         pill_layout.addWidget(self.status_dot)
 
         self.status_text = QLabel("Local model ready")
+        self.status_text.setMaximumWidth(190)
         self.status_text.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px; font-weight: 500;")
         pill_layout.addWidget(self.status_text)
         pill_layout.addStretch()
@@ -482,9 +747,16 @@ class FloatingBar(QFrame):
         self.collapse_button.clicked.connect(self.toggle_expand)
         pill_layout.addWidget(self.collapse_button)
 
+        model_id = str(getattr(self.app_core, "model_id", "") or "")
+        workspace = str(getattr(self.app_core, "workspace_root", "") or "")
+        self.setToolTip(
+            f"JO AI — {model_id}\nWorkspace: {workspace}\n"
+            "Drag to move · Click to expand · Ctrl+J show/hide"
+        )
+
         # Expanded dropdown panel (starts hidden, positioned below pill)
         self.panel = QWidget(self)
-        self.panel.setGeometry(0, PILL_H, PANEL_W, PANEL_H)
+        self.panel.setGeometry(0, PILL_H, PANEL_W, self._panel_h)
         self.panel.hide()
         exp_layout = QVBoxLayout(self.panel)
         exp_layout.setContentsMargins(0, 0, 0, 0)
@@ -653,28 +925,22 @@ class FloatingBar(QFrame):
 
     # ---------- Expand / collapse animation ----------
 
-    def _animate_size(self, target: QSize) -> None:
-        if hasattr(self, "_anim_size"):
-            self._anim_size.stop()
-        self._anim_size = QPropertyAnimation(self, b"size", self)
-        self._anim_size.setDuration(150)
-        self._anim_size.setStartValue(self.size())
-        self._anim_size.setEndValue(target)
-        self._anim_size.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim_size.start()
-
     def expand(self) -> None:
         if self._expanded:
             return
+        if self._peek_hidden:
+            self._peek_restore()
         self._expanded = True
         self.collapse_button.setIcon(self._make_icon("chevron_up"))
         self.collapse_button.setText("Collapse")
         self.collapse_button.setFixedWidth(88)
         self.collapse_button.setToolTip("Collapse chat")
         self.collapse_button.setAccessibleName("Collapse chat")
-        self.pill.setGeometry(0, 0, PANEL_W, PILL_H)
         self.panel.show()
-        self._animate_size(QSize(EXPANDED_W, EXPANDED_H))
+        self._panel_h = self._panel_height_for(self._screen_rect())
+        self._arrange_children()
+        self._animate_geometry(self._target_geometry(True))
+        self._autohide_timer.stop()
         self._reset_auto_collapse()
         QTimer.singleShot(100, lambda: self.text_input.setFocus())
 
@@ -688,9 +954,10 @@ class FloatingBar(QFrame):
         self.collapse_button.setToolTip("Expand chat")
         self.collapse_button.setAccessibleName("Expand chat")
         self.text_input.clearFocus()
-        self.pill.setGeometry(0, 0, PILL_W, PILL_H)
-        self._animate_size(QSize(PILL_W, PILL_H))
-        QTimer.singleShot(160, lambda: self.panel.hide() if not self._expanded else None)
+        self._arrange_children()
+        self._animate_geometry(self._target_geometry(False))
+        QTimer.singleShot(190, lambda: self.panel.hide() if not self._expanded else None)
+        self._reset_auto_collapse()
 
     def toggle_expand(self) -> None:
         self.collapse() if self._expanded else self.expand()
@@ -699,6 +966,7 @@ class FloatingBar(QFrame):
         self._collapse_timer.stop()
         if self._expanded and not self._busy:
             self._collapse_timer.start()
+        self._arm_autohide()
 
     def _on_idle_timeout(self) -> None:
         if self._expanded and not self._busy:
@@ -708,6 +976,10 @@ class FloatingBar(QFrame):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._peek_hidden:
+                self._peek_restore()
+                self._press_pos = event.globalPosition().toPoint()
+                return
             self._press_pos = event.globalPosition().toPoint()
             if not self._expanded:
                 self._drag_pos = self._press_pos
@@ -719,15 +991,22 @@ class FloatingBar(QFrame):
             if delta.manhattanLength() > 3:
                 self.move(self.pos() + delta)
                 self._drag_pos = event.globalPosition().toPoint()
+                self._autohide_timer.stop()
                 event.accept()
                 return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        dragged = False
         if event.button() == Qt.MouseButton.LeftButton and self._press_pos and not self._expanded:
             moved = (event.globalPosition().toPoint() - self._press_pos).manhattanLength()
-            if moved < 5:
+            if moved >= 5 and self._drag_pos is not None:
+                dragged = True
+            elif moved < 5:
                 self.toggle_expand()
+        if dragged:
+            self._save_custom_position()
+            self._apply_saved_geometry(animate=False)
         self._drag_pos = None
         self._press_pos = None
         super().mouseReleaseEvent(event)
@@ -745,6 +1024,21 @@ class FloatingBar(QFrame):
                 self.guide.clear()
             return
         super().keyPressEvent(event)
+
+    def _set_status(self, text: str) -> None:
+        """Set status text, eliding long step names to the pill width."""
+        fm = self.status_text.fontMetrics()
+        self.status_text.setText(
+            fm.elidedText(str(text), Qt.TextElideMode.ElideRight, 190)
+        )
+
+    def _trim_chat(self) -> None:
+        """Drop oldest bubbles so long sessions don't slow the UI down."""
+        while self.chat_layout.count() > MAX_CHAT_ROWS + 1:
+            item = self.chat_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
 
     # ---------- Chat ----------
 
@@ -769,6 +1063,7 @@ class FloatingBar(QFrame):
         row_layout.addWidget(bubble)
         row_layout.addStretch()
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, row)
+        self._trim_chat()
         self._scroll_to_bottom()
         self._reset_auto_collapse()
 
@@ -785,20 +1080,47 @@ class FloatingBar(QFrame):
                 widget.deleteLater()
 
     def _on_text_changed(self, text: str) -> None:
-        self.send_btn.setEnabled(bool(text.strip()) and not self._busy)
+        self.send_btn.setEnabled(bool(text.strip()))
         self._reset_auto_collapse()
+
+    def _sync_busy(self) -> None:
+        """_busy mirrors 'a request or a voice capture is in flight'."""
+        self._busy = bool(self._request_active or self._voice_active)
 
     def _send_from_expanded(self) -> None:
         text = self.text_input.text().strip()
-        if not text or self._busy:
+        if not text:
             return
         self.text_input.clear()
-        self._process_text(text)
+        self._enqueue_text(text)
 
-    def _process_text(self, text: str) -> None:
-        """Dispatch request to worker thread (never blocks GUI)."""
-        self._busy = True
+    def _enqueue_text(self, text: str) -> None:
+        """Queue a user request; dispatch immediately when the worker is free."""
+        if self._request_active or self._voice_active:
+            self._pending_texts.append(text)
+            self.add_user_message(text)
+            self.add_assistant_message(
+                f"⏳ Queued ({len(self._pending_texts)} waiting) — runs after the current task."
+            )
+            self._set_status(f"Queued — {len(self._pending_texts)} waiting")
+            return
+        self.add_user_message(text)
+        self._dispatch_request(text)
+
+    def _dispatch_next(self) -> None:
+        """Start the next queued request, if any."""
+        if self._pending_texts and not self._request_active and not self._voice_active:
+            self._dispatch_request(self._pending_texts.pop(0))
+
+    def _dispatch_request(self, text: str) -> None:
+        """Send a request to the worker thread and flip the UI to busy."""
+        self._request_active = True
+        self._sync_busy()
         self._collapse_timer.stop()
+        self._autohide_timer.stop()
+        self._busy_since = time.monotonic()
+        self._elapsed_timer.start()
+        self._step_status = False
         if hasattr(self.app_core, "task_controller"):
             self.app_core.task_controller.clear_cancel()
             self.app_core.task_controller.set_task_active(True)
@@ -807,19 +1129,23 @@ class FloatingBar(QFrame):
             self.app_core.action_executor.step_callback = self._on_step
             self.app_core.action_executor.cursor_callback = self._animate_cursor_for_action
             self.app_core.action_executor.input_event_callback = self._emit_input_event
-        self.add_user_message(text)
-        self.send_btn.setEnabled(False)
-        self.send_btn.hide()
+        # Input stays enabled so the user can keep typing; send queues instead.
+        self.send_btn.setEnabled(bool(self.text_input.text().strip()))
         self.mic_btn.setEnabled(False)
         self.stop_btn.show()
         self.stop_btn.setEnabled(True)
-        self.text_input.setEnabled(False)
-        self.status_text.setText("JO is working")
+        self._set_status("JO is working")
         self.status_dot.set_status("thinking")
 
         self._request_counter += 1
         req_id = f"req-{self._request_counter}"
         self._worker.request.emit(req_id, text)  # queued to worker thread
+
+    def _on_elapsed_tick(self) -> None:
+        if not self._request_active or getattr(self, "_step_status", False):
+            return
+        elapsed = int(time.monotonic() - (self._busy_since or 0))
+        self._set_status(f"JO is working · {elapsed}s")
 
     def _on_step(self, step: str) -> None:
         """Live task timeline update from the worker thread."""
@@ -827,7 +1153,8 @@ class FloatingBar(QFrame):
 
     @Slot(str)
     def _update_step(self, step: str) -> None:
-        self.status_text.setText(step)
+        self._step_status = True
+        self._set_status(step)
 
     def _emit_input_event(self, event: dict) -> None:
         """Thread-safe bridge: flash keys on the virtual keyboard HUD."""
@@ -877,20 +1204,33 @@ class FloatingBar(QFrame):
 
     def _stop_task(self) -> None:
         """Skydive-style Stop: cancel active task without closing notch."""
+        self._pending_texts.clear()
         if self._voice_listening:
             self._voice_cancel_event.set()
             self.stop_btn.setEnabled(False)
-            self.status_text.setText("Stopping voice input")
+            self._set_status("Stopping voice input")
             return
         if hasattr(self.app_core, "task_controller"):
             self.app_core.task_controller.cancel()
             self.app_core.task_controller.set_task_active(False)
         self.guide.clear()
-        self.status_text.setText("Stopped")
+        self._set_status("Stopped")
         self.stop_btn.hide()
 
+    def _finish_activity_ui(self) -> None:
+        """Common UI restore after a request or voice capture ends."""
+        self._elapsed_timer.stop()
+        self.stop_btn.hide()
+        self.stop_btn.setEnabled(True)
+        self.send_btn.setEnabled(bool(self.text_input.text().strip()))
+        self.mic_btn.setEnabled(bool(getattr(self.app_core, "enable_microphone", True)))
+        self._refresh_live_indicator()
+        self._reset_auto_collapse()
+
     def _on_request_finished(self, request_id: str, reply: str) -> None:
-        self._busy = False
+        self._request_active = False
+        self._sync_busy()
+        self._step_status = False
         if hasattr(self.app_core, "task_controller"):
             self.app_core.task_controller.set_task_active(False)
         self.guide.clear()
@@ -906,7 +1246,7 @@ class FloatingBar(QFrame):
                         f"✏️ Drawing {len(items)} annotation(s) over your screen — "
                         "click-through only; nothing in your apps was modified."
                     )
-                    self.status_text.setText("Annotations active — Esc or tray to clear")
+                    self._set_status("Annotations active — Esc or tray to clear")
                 else:
                     self.guide.clear()
                     self.add_assistant_message("Cleared on-screen annotations.")
@@ -935,7 +1275,7 @@ class FloatingBar(QFrame):
                 self.add_assistant_message(
                     "👆 Highlighting: " + ", ".join(labels)
                 )
-                self.status_text.setText("Guide active — clear from tray menu")
+                self._set_status("Guide active — clear from tray menu")
                 self.status_dot.set_status("online")
             except (KeyError, TypeError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
                 self.add_assistant_message(f"Could not render screen annotations: {exc}")
@@ -953,94 +1293,93 @@ class FloatingBar(QFrame):
                     QRect(left, top, right - left, bottom - top), label
                 )
                 self.add_assistant_message(f"👆 Highlighting: {label or 'target on screen'}")
-                self.status_text.setText("Guide active — clear from tray menu")
+                self._set_status("Guide active — clear from tray menu")
                 self.status_dot.set_status("online")
             except (IndexError, ValueError, RuntimeError) as exc:
                 self.add_assistant_message(f"Could not render screen guide: {exc}")
         else:
             self.add_assistant_message(reply)
 
-        self.stop_btn.hide()
-        self.stop_btn.setEnabled(True)
-        self.send_btn.show()
-        self.mic_btn.setEnabled(bool(getattr(self.app_core, "enable_microphone", True)))
-        self.send_btn.setEnabled(bool(self.text_input.text().strip()))
-        self.text_input.setEnabled(True)
-        self.text_input.setFocus()
-        if not self.guide.isVisible():
-            self.status_text.setText("Local model ready")
-        self.status_dot.set_status("online")
-        self._refresh_live_indicator()
-        self._reset_auto_collapse()
+        self._finish_activity_ui()
+        self._dispatch_next()
+        if not self.guide.isVisible() and not self._busy:
+            self._set_status("Local model ready")
+        self.status_dot.set_status("thinking" if self._busy else "online")
 
     # ---------- Voice ----------
 
     def _on_mic_toggled(self, active: bool) -> None:
         self.mic_btn.setIcon(self._make_icon("microphone", "#111111" if active else "#E6E7EB"))
         if active:
-            self.status_text.setText("Listening…")
+            if self._request_active:
+                self.mic_btn.setChecked(False)
+                self._set_status("Wait for the current task to finish")
+                return
+            self._set_status("Listening…")
             self.status_dot.set_status("listening")
             self.expand()
             QTimer.singleShot(100, self._process_voice)
         else:
-            self.status_text.setText("Local model ready")
-            self.status_dot.set_status("online")
+            if self._voice_listening:
+                self._voice_cancel_event.set()
+            if not self._busy:
+                self._set_status("Local model ready")
+                self.status_dot.set_status("online")
 
     def _process_voice(self) -> None:
         if not self.mic_btn.isChecked():
             return
         if not getattr(self.app_core, "enable_microphone", True):
             self.mic_btn.setChecked(False)
-            self.status_text.setText("Microphone disabled in Settings")
+            self._set_status("Microphone disabled in Settings")
             return
-        if self._busy:
+        if self._voice_active or self._request_active:
+            self.mic_btn.setChecked(False)
+            self._set_status("Wait for the current task to finish")
             return
-        self._busy = True
+        self._voice_active = True
+        self._sync_busy()
         self._voice_listening = True
         self._voice_cancel_event.clear()
         if hasattr(self.app_core, "task_controller"):
             self.app_core.task_controller.clear_cancel()
             self.app_core.task_controller.set_task_active(True)
         self._collapse_timer.stop()
-        self.send_btn.setEnabled(False)
-        self.send_btn.hide()
+        self._autohide_timer.stop()
         self.stop_btn.show()
         self.stop_btn.setEnabled(True)
-        self.text_input.setEnabled(False)
         self.mic_btn.setEnabled(False)
         self._worker.voice_requested.emit(self._voice_cancel_event)
 
     @Slot(object)
     def _on_voice_finished(self, result: tuple[str | None, str | None]) -> None:
         transcript, error = result
-        self._busy = False
+        self._voice_active = False
+        self._sync_busy()
         if hasattr(self.app_core, "task_controller"):
             self.app_core.task_controller.set_task_active(False)
         self._voice_listening = False
-        self.text_input.setEnabled(True)
-        self.send_btn.show()
         self.send_btn.setEnabled(bool(self.text_input.text().strip()))
         self.stop_btn.hide()
         self.stop_btn.setEnabled(True)
         self.mic_btn.setEnabled(bool(getattr(self.app_core, "enable_microphone", True)))
         self.mic_btn.setChecked(False)
-        self.status_dot.set_status("online")
         if self._voice_cancel_event.is_set():
-            self.status_text.setText("Voice input cancelled")
+            self._set_status("Voice input cancelled")
             self._reset_auto_collapse()
             return
         if error:
             self.add_assistant_message(f"Voice recognition failed: {error}")
-            self.status_text.setText("Voice recognition failed")
+            self._set_status("Voice recognition failed")
             self._reset_auto_collapse()
             return
         if transcript:
-            self._process_text(transcript)
+            self._enqueue_text(transcript)
         else:
-            self.status_text.setText("No speech detected")
+            self._set_status("No speech detected")
             self.status_dot.set_status("online")
             self._reset_auto_collapse()
-            QTimer.singleShot(2000, lambda: self.status_text.setText("Local model ready"))
+            QTimer.singleShot(2000, lambda: self._set_status("Local model ready"))
 
     # ---------- Live screen awareness (eye button + sharing indicator) ----------
 
@@ -1068,7 +1407,7 @@ class FloatingBar(QFrame):
                 "periodic screenshots, not continuous video). Click to stop."
             )
             if not self._busy and not self.guide.isVisible():
-                self.status_text.setText(f"Sharing screen · {interval}s sampled")
+                self._set_status(f"Sharing screen · {interval}s sampled")
                 self.status_dot.set_status("listening")
             if not self._live_timer.isActive():
                 self._live_timer.start()
@@ -1079,7 +1418,7 @@ class FloatingBar(QFrame):
             if self._live_timer.isActive():
                 self._live_timer.stop()
             if was_running and not self._busy and not self.guide.isVisible():
-                self.status_text.setText("Local model ready")
+                self._set_status("Local model ready")
                 self.status_dot.set_status("online")
 
     def _poll_screen_monitor(self) -> None:
@@ -1123,7 +1462,7 @@ class FloatingBar(QFrame):
             else "Virtual keyboard (click keys to type into the active app)"
         )
         if not self._busy and not self.guide.isVisible() and not self._live_was_running:
-            self.status_text.setText(
+            self._set_status(
                 "Virtual keyboard — click keys to type" if active else "Local model ready"
             )
             self.status_dot.set_status("online")
@@ -1183,11 +1522,11 @@ class FloatingBar(QFrame):
 
     def _list_elements(self) -> None:
         self.expand()
-        self._process_text("/elements")
+        self._enqueue_text("/elements")
 
     def _describe_window(self) -> None:
         self.expand()
-        self._process_text("/window")
+        self._enqueue_text("/window")
 
     def _open_settings(self) -> None:
         """Open a compact monochrome settings dialog for workspace/model/voice."""
@@ -1266,6 +1605,25 @@ class FloatingBar(QFrame):
         pause_check.setChecked(bool(cfg.get("pause_on_user_input", True)) if cfg else True)
         form.addRow("", pause_check)
 
+        pos_labels = {
+            "top-center": "Top center", "top-left": "Top left", "top-right": "Top right",
+            "bottom-center": "Bottom center", "bottom-left": "Bottom left",
+            "bottom-right": "Bottom right", "custom": "Custom (dragged)",
+        }
+        pos_combo = QComboBox()
+        pos_combo.addItems(list(pos_labels.values()))
+        current_pos = "custom" if self._current_preset() == "custom" else self._current_preset()
+        pos_combo.setCurrentText(pos_labels.get(current_pos, "Top center"))
+        form.addRow("Notch position:", pos_combo)
+
+        from PySide6.QtWidgets import QSpinBox
+        autohide_spin = QSpinBox()
+        autohide_spin.setRange(0, 86400)
+        autohide_spin.setSuffix(" s")
+        autohide_spin.setSpecialValueText("Off")
+        autohide_spin.setValue(int(cfg.notch_autohide_seconds) if cfg else 0)
+        form.addRow("Auto-hide after idle:", autohide_spin)
+
         buttons = QHBoxLayout()
         buttons.addStretch()
         save_btn = QPushButton("Save")
@@ -1289,6 +1647,16 @@ class FloatingBar(QFrame):
                 custom_instructions=custom_edit.toPlainText(),
                 pause_on_user_input=pause_check.isChecked(),
             )
+            label_to_pos = {v: k for k, v in pos_labels.items()}
+            self.set_notch_position(label_to_pos.get(pos_combo.currentText(), "top-center"))
+            if cfg is not None:
+                try:
+                    cfg.set("notch_autohide_seconds", int(autohide_spin.value()))
+                except Exception:  # noqa: BLE001
+                    pass
+            self._arm_autohide()
+            if self._tray_autohide_action is not None:
+                self._tray_autohide_action.setChecked(autohide_spin.value() > 0)
             self.mic_btn.setEnabled(self.app_core.enable_microphone)
             self.add_assistant_message("⚙️ Settings applied.")
             dialog.accept()
@@ -1312,6 +1680,8 @@ class FloatingBar(QFrame):
             if task_controller is not None:
                 task_controller.cancel()
             self._collapse_timer.stop()
+            self._autohide_timer.stop()
+            self._elapsed_timer.stop()
             self.guide.clear()
             self.cursor_overlay.close()
             if hasattr(self, "_live_timer"):
